@@ -23,7 +23,8 @@ class InstallationIdentity
         return LicenseInstallation::create([
             'installation_uuid' => (string) Str::uuid(),
             'signing_secret' => Str::random(64),
-            'domain' => app()->runningInConsole() ? null : request()->getHost(),
+            // A guest's Host header is not trusted (see IdentityWatch::trustedHost()).
+            'domain' => app()->runningInConsole() ? null : IdentityWatch::trustedHost(request()),
         ]);
     }
 }

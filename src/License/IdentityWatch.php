@@ -24,6 +24,12 @@ use SUBandL\Support\DeviceSerial;
  * The known device and domain live in the database (license_installations:
  * fingerprint + domain). Nothing known yet is NOT a change: the current
  * device/domain become the baseline, without contacting the provider.
+ *
+ * A request's Host header is set by whoever sends it, so it is only trusted
+ * from a signed-in user (see trustedHost()). A guest request -- an internet
+ * bot probing the server as an open proxy with "Host: azenv.net", say -- must
+ * never become the install's domain: on a local install that domain then
+ * reads as "licensed for azenv.net but running on localhost" and locks it.
  */
 class IdentityWatch
 {
@@ -52,6 +58,30 @@ class IdentityWatch
         }
 
         return $host;
+    }
+
+    /**
+     * The request's host, only when a signed-in user sent it; null for guests,
+     * console runs and when the session can't be read. Anything that stores or
+     * sends the browsed host as this install's domain goes through here.
+     */
+    public static function trustedHost(?Request $request): ?string
+    {
+        if (! $request) {
+            return null;
+        }
+
+        try {
+            if (! $request->user()) {
+                return null;
+            }
+        } catch (\Throwable $e) {
+            return null;
+        }
+
+        $host = strtolower((string) $request->getHttpHost());
+
+        return $host !== '' ? $host : null;
     }
 
     public static function isLocal(?string $host): bool
@@ -88,7 +118,7 @@ class IdentityWatch
             return $canonical;
         }
 
-        if ($domain = self::domain($request?->getHttpHost())) {
+        if ($domain = self::domain(self::trustedHost($request))) {
             return $domain;
         }
 
@@ -192,7 +222,7 @@ class IdentityWatch
         // Behind reverse proxies getHttpHost() may reflect an internal host
         // unless trusted proxy headers are configured. Prefer the app URL's
         // canonical host to avoid false domain-change verdicts.
-        $domain = self::domain($request->getHttpHost());
+        $domain = self::domain(self::trustedHost($request));
         $canonical = self::domain(parse_url((string) config('app.url'), PHP_URL_HOST));
         if ($canonical !== null) {
             $domain = $canonical;
@@ -231,7 +261,7 @@ class IdentityWatch
         }
 
         $installation = InstallationIdentity::current();
-        $domain = $request ? self::domain($request->getHttpHost()) : null;
+        $domain = self::domain(self::trustedHost($request));
         $canonical = self::domain(parse_url((string) config('app.url'), PHP_URL_HOST));
         if ($canonical !== null) {
             $domain = $canonical;

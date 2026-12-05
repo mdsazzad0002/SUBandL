@@ -71,7 +71,7 @@ class LicenseVerifier
         // Record which domain first verified this license, purely for display/audit.
         // Enforcement is the provider's device_id binding, which the portal can clear
         // to allow a legitimate migration.
-        if (empty($state->domain) && ! app()->runningInConsole() && ($currentHost = request()->getHost())) {
+        if (empty($state->domain) && ! app()->runningInConsole() && ($currentHost = IdentityWatch::trustedHost(request()))) {
             $state->domain = $currentHost;
         }
 
