@@ -110,7 +110,11 @@ return [
     // is asked again. A live-licensed install opened on a local address
     // (http://bmspos.localhost/, 127.0.0.1, a hosts alias) from the machine it
     // is bound to is not tampering -- the provider confirms it, and this is
-    // only how long that answer is remembered so the notice stops showing.
+    // only how long that answer is remembered so the dialog stops showing.
+    //
+    // Minimum 24: a lower value is raised to a day. Nothing is gated on this,
+    // so asking again sooner would only interrupt a working owner for an
+    // answer that has not changed.
     'local_access_confirm_hours' => 24,
 
     // POST /subandl/webhook: the provider calls it right after a payment, due

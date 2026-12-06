@@ -412,10 +412,14 @@ class IdentityWatch
             // Remember the answer, or every page load would ask again and the
             // notice would never clear. Only how often we ASK -- the provider
             // still decides, on each call it does get.
+            // At least a day, whatever the config says: the provider has just
+            // confirmed this machine may be reached on this address, and
+            // re-asking more often than daily only puts the dialog back in a
+            // working owner's face for an answer that has not changed.
             Cache::put(
                 self::localAccessKey($request),
                 true,
-                now()->addHours(max(1, (int) config('subandl.local_access_confirm_hours', 24)))
+                now()->addHours(max(24, (int) config('subandl.local_access_confirm_hours', 24)))
             );
 
             ActivityLog::record('license', true, "Provider accepted local access from {$request->getHost()} on the licensed machine.");

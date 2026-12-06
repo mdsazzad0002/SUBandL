@@ -250,11 +250,15 @@ const noticeCard = $('.sbw-noticecard');
 const challengeModal = $('.sbw-challengemodal');
 const challengeCard = $('.sbw-challengecard');
 
-// The open challenge the user has dismissed on this page. Nothing is blocked
-// while a challenge is open, so "Got it" only quiets the dialog; it comes back
-// on the next page if the provider still has not answered, and disappears by
-// itself the moment it does.
-let challengeDismissed = null;
+// The challenge dialog has no close button on purpose: it is not asking the
+// user anything, it is reporting a check that is already running. So it must
+// close ITSELF -- the moment the provider answers, and also when the provider
+// does not, because nothing is blocked while a challenge is open and a dialog
+// across the screen that only the provider can dismiss would trap the user.
+const CHALLENGE_SNOOZE_KEY = 'sbw-challenge-asked';
+const CHALLENGE_RETRY_MS = 5 * 60 * 1000;
+let challengeBusy = false;
+let challengeGaveUp = null;
 const mini = $('.sbw-mini');
 
 // Minimized update: the modal is hidden and a small pill (bottom corner) keeps
@@ -679,12 +683,13 @@ const CHALLENGE_TEXT = {
 function renderChallenge() {
     const lic = state?.license;
     const challenge = lic?.challenge || null;
-
-    if (challenge !== challengeDismissed) challengeDismissed = null;
-
     const copy = challenge ? CHALLENGE_TEXT[challenge] : null;
+
+    // Shown only while we are actually resolving it. Not asked recently, not
+    // already given up on this page, and nothing else on screen to sit over.
     const show = !!copy
-        && challenge !== challengeDismissed
+        && challenge !== challengeGaveUp
+        && (challengeBusy || !snoozed(CHALLENGE_SNOOZE_KEY))
         && !pageMode
         && modal.hidden
         && payModal.hidden
@@ -707,12 +712,42 @@ function renderChallenge() {
         </div>
         <div class="sbw-modal-body">
             <p>${copy.body(lic)}</p>
-            <p class="sbw-muted">Nothing is blocked. This message disappears once the provider answers.</p>
-            <div class="sbw-actions">
-                <button type="button" class="sbw-btn sbw-btn-lg" data-sbw="challenge-ok">Got it</button>
-            </div>
+            <p class="sbw-muted" role="status">Confirming with the provider… this closes by itself.</p>
         </div>`;
     challengeModal.hidden = false;
+
+    resolveChallenge(challenge);
+}
+
+/* Ask the provider NOW instead of waiting for the five-minute state poll, so
+   the dialog closes in a second or two rather than sitting there.
+
+   It always ends, whatever the answer: resolved means `challenge` is gone and
+   the dialog has nothing to show; unresolved means the provider is slow or
+   unreachable, and since access is not blocked either way the dialog gets out
+   of the way and the next page (or the next poll) tries again. The snooze
+   keeps that to one provider call per CHALLENGE_RETRY_MS however much the user
+   clicks around. */
+async function resolveChallenge(challenge) {
+    if (challengeBusy || challenge === challengeGaveUp) return;
+
+    challengeBusy = true;
+    snooze(CHALLENGE_SNOOZE_KEY, CHALLENGE_RETRY_MS);
+
+    try {
+        await api.refreshLicense();
+        await refresh(true);
+    } catch (error) {
+        /* An unreachable provider is not an error to report here. */
+    }
+
+    challengeBusy = false;
+
+    // Still open: stop asking on this page rather than keep the dialog up.
+    if (state?.license?.challenge) challengeGaveUp = challenge;
+
+    challengeModal.hidden = true;
+    renderChallenge();
 }
 
 // Stays on screen while payment is late, whatever "Later" was pressed —
@@ -1739,11 +1774,6 @@ root.addEventListener('click', (event) => {
             hideModal();
             openPanel('license');
             break;
-        case 'challenge-ok':
-            challengeDismissed = state?.license?.challenge || null;
-            challengeModal.hidden = true;
-
-            return;
         case 'notice-ok':
             hideNoticeModal();
             autoPrompt();
