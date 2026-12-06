@@ -163,16 +163,36 @@ Every step is written to the **activity log** (`license_activity_logs`), which a
 
 **Device serial.** The device is the machine's own serial: the hardware (SMBIOS) UUID on Windows (MachineGuid when the board ships a placeholder), `IOPlatformUUID` on macOS and `/etc/machine-id` on Linux. It is read once and kept in the system temp folder, which is never copied with the project. The stored fingerprint (`license_installations.fingerprint`) is `sn:` + a hash of it. Where no serial can be read (`exec` disabled), host name + install folder is used as before, without enforcement.
 
-**Tampered.** The install counts as tampered, and access pauses with the reason on screen, when:
+**Tampered, or challenged.** Two kinds of verdict, split by who can actually judge.
+
+The install counts as **tampered**, and access pauses with the reason on screen, when:
 
 - it is licensed for a public domain but is browsed locally (a copy of the live site opened on `localhost` or an IP), or
-- its fingerprint is a device serial of another machine.
+- it is running **locally** on a device whose serial is another machine's.
+
+Both are cases with no live domain, so the portal has nothing to match the install against and the device has to be enforced here. **A local install therefore stays bound to its device, as before.**
+
+A device change on a **live** domain is not decided here any more — it is raised as a **challenge** (`challenge: "device_changed"`) for the portal, which holds the domain binding and the branch count and so can tell a hosting migration, a rebuilt container or a restored backup from a second copy. The portal's signed `ok` re-baselines the device; its `device_mismatch` locks. Nothing locks while a challenge is open, and it is re-asked at most once per `challenge_retry_minutes` (60). The signature matters here: only an answer the install could verify may clear a device, or a look-alike API would clear it by replying `ok`.
+
+> **During rollout:** until the portal answers `challenge`, a **live** install is not device-locked — the question is asked and never resolves, and an unanswered question must not lock a paying customer out. Local installs are unaffected. See [PROVIDER-SPEC.md](PROVIDER-SPEC.md) §2b.
 
 This is decided on every request and never stored: the provider sees the copied `device_id`, so a provider verdict can't clear it. Upgrading from an older version only records the serial; old host + folder fingerprints are never enforced. To move a site to a new machine on purpose, clear `fingerprint` in `license_installations` there. Every provider call also sends `device_fingerprint` and `environment`, for a provider that binds the device.
 
-When a request comes from a different public domain than the known one, the license is re-verified live right then (`verify_on_identity_change`). The live call gives up after `identity_check_timeout` seconds (5); while the provider is down the page carries on with the stored state. Background checks send the stored domain, so the provider's domain binding applies to them too.
+When a request comes from a different public domain than the known one, the license is re-verified live right then (`verify_on_identity_change`). The live call gives up after `identity_check_timeout` seconds (5); while the provider is down the page carries on with the stored state. Background checks send the stored domain, so the provider's domain binding applies to them too. **A different public domain is not tampering** — the provider decides, and a genuine site move is approved and remembered.
 
-Behind a reverse proxy, configure trusted proxies so Laravel sees the public host. Otherwise the internal host or IP counts as local and the site reads as tampered.
+**APP_URL is not part of any of this.** It is neither the binding, nor the tamper baseline, nor what a domain change is measured against, so a deployment whose `APP_URL` does not match the host it is served on is never flagged, and editing it in `.env` cannot move, hide or claim a domain. The domain a license is bound to is `license_installations.domain` here and the provider's own record there, and it is only ever set from a host a **signed-in user was actually browsing** — observed, not configured. `APP_URL`'s host is still reported, as `configured_host`, purely so the portal can show it and flag a divergence. The one exception is a brand-new install that has never been bound and has no admin logged in yet, where it is the only hint available. `php artisan subandl:status` lists it as "not used for licensing".
+
+Behind a reverse proxy, configure trusted proxies so Laravel sees the public host. Otherwise the internal host or IP counts as local and the site reads as tampered. (`APP_URL` used to paper over this; it no longer does, because the same mechanism let a copy announce the licensed domain.)
+
+### Signed license answers
+
+`provider_url` is config, so a copy can be pointed at a look-alike API that answers `{"license_valid": true}` to everything — which would bypass the domain binding, the device serial and the tamper check at once, since those only decide what is *sent*. So each install has its own `signing_secret` (generated at install, in `license_installations`):
+
+- every call carries `nonce`, `signed_at` and `install_signature`, an HMAC-SHA256 over the key-sorted payload — the provider rejects a replayed or edited one;
+- the secret itself reaches the provider **once**, on the first `/api/verify-license`, and never again after the provider's first signed answer (`secret_registered_at`). A `.env` repointed at a fake API on an install that has already registered gets no secret, so it cannot sign a verdict;
+- the provider signs its answer, and an answer whose signature is wrong is treated as **unreachable**, never as invalid — a forgery leaves the stored state alone and locks nothing.
+
+Set `SUBANDL_REQUIRE_SIGNED_RESPONSE=true` once the portal signs, to reject unsigned answers too. Leave it off until then. See [PROVIDER-SPEC.md](PROVIDER-SPEC.md) for what the portal must implement.
 
 ### Instant refresh from the portal (webhook)
 
@@ -311,5 +331,5 @@ The update zip holds paths relative to the project root, for example `app/...` a
 
 ## Provider API contract
 
-`POST /api/verify-license`, `/api/check-update`, `/api/{module}-status`, `/api/backup/{initialize,chunk,complete}`. Every call carries `software`, `license_key`, `client_name`, `date`, `device_id` and `domain`.
+`POST /api/verify-license`, `/api/check-update`, `/api/{module}-status`, `/api/backup/{initialize,chunk,complete}`. Every call carries `software`, `license_key`, `client_name`, `date`, `device_id` and `domain`, plus — from `api_version` 3 — `observed_host`, `configured_host`, `bound_host`, `serial_unavailable`, `nonce`, `signed_at` and `install_signature`. **[PROVIDER-SPEC.md](PROVIDER-SPEC.md) is the full contract**, including which fields to bind a license to and how to sign an answer.
 Set `SUBANDL_CLIENT_NAME` when `APP_NAME` is not the customer's meaningful full name. Database backup filenames include the client name, software slug, database name and timestamp, so a downloaded backup can be identified without opening it.

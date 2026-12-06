@@ -19,6 +19,7 @@ return new class extends Migration
             'signing_secret' => fn (Blueprint $t) => $t->string('signing_secret'),
             'domain' => fn (Blueprint $t) => $t->string('domain')->nullable(),
             'fingerprint' => fn (Blueprint $t) => $t->string('fingerprint', 64)->nullable(),
+            'secret_registered_at' => fn (Blueprint $t) => $t->timestamp('secret_registered_at')->nullable(),
         ]);
 
         $this->ensure(config('subandl.tables.states', 'license_states'), [

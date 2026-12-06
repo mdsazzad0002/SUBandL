@@ -64,9 +64,15 @@ class EnsureLicenseValid
     /**
      * The exceptions to "page loads never contact the provider", each verified
      * live right now:
-     *  - the site is opened on a domain, or runs on a device, other than the one
-     *    in the database, so a copied or moved install is caught (or a legitimate
-     *    move confirmed) immediately. A first visit only records the baseline.
+     *  - the site is opened on a domain other than the one in the database, so
+     *    a copied or moved install is caught (or a legitimate move confirmed)
+     *    immediately. A first visit only records the baseline.
+     *  - a challenge is open: this install runs on a live domain but not on the
+     *    device it is bound to, and only the portal can tell a hosting
+     *    migration from a second copy (see IdentityWatch::challengeReason()).
+     *    Throttled to one ask per challenge_retry_minutes, since a portal that
+     *    does not sign its answers can never close the challenge and a page
+     *    load must not turn into a provider call every time.
      *  - the license has never had a verdict (unverified), so a fresh install
      *    learns whether its license exists on the first open instead of waiting
      *    for the scheduler.
@@ -84,7 +90,7 @@ class EnsureLicenseValid
         $identityChanged = config('subandl.verify_on_identity_change', true)
             && app(IdentityWatch::class)->changed($request);
 
-        if (! $unverified && ! $identityChanged) {
+        if (! $unverified && ! $identityChanged && ! $this->challengeDue()) {
             return;
         }
 
@@ -119,5 +125,32 @@ class EnsureLicenseValid
             config($saved);
             $lock->release();
         }
+    }
+
+    /**
+     * An open challenge that has not been put to the provider recently.
+     *
+     * The marker is keyed by the challenge AND this machine, so a different
+     * device raises a fresh question instead of inheriting the last one's
+     * back-off. Set before the call, not after, so a provider that never
+     * answers still costs one call per interval.
+     */
+    private function challengeDue(): bool
+    {
+        $challenge = IdentityWatch::challengeReason();
+
+        if ($challenge === null) {
+            return false;
+        }
+
+        $key = 'subandl:challenge:' . sha1($challenge . '|' . IdentityWatch::device());
+
+        if (Cache::get($key)) {
+            return false;
+        }
+
+        Cache::put($key, true, now()->addMinutes(max(5, (int) config('subandl.challenge_retry_minutes', 60))));
+
+        return true;
     }
 }

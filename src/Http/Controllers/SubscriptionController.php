@@ -648,7 +648,7 @@ class SubscriptionController extends Controller
         ];
     }
 
-    /** @return array{device_id: string, domain: ?string, environment: string, device_serial: ?string} */
+    /** @return array{device_id: string, domain: ?string, environment: string, device_serial: ?string, observed_host: ?string, configured_host: ?string, challenge: ?string} */
     private function identity(): array
     {
         $payload = app(LicenseClient::class)->identityPayload();
@@ -659,6 +659,13 @@ class SubscriptionController extends Controller
             'domain' => $payload['domain'] ?? IdentityWatch::boundHost(),
             'environment' => IdentityWatch::environment(),
             'device_serial' => DeviceSerial::get(),
+            // Shown so an admin can see what the licensing actually goes by
+            // (the host in the address bar) and what it ignores (APP_URL).
+            'observed_host' => $payload['observed_host'] ?? null,
+            'configured_host' => $payload['configured_host'] ?? null,
+            // A device question the portal has yet to answer. Nothing is
+            // blocked while it is open, so this is informational.
+            'challenge' => $payload['challenge'] ?? null,
         ];
     }
 

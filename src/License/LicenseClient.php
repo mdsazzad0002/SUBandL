@@ -19,8 +19,10 @@ class LicenseClient
 {
     public function verify(): array
     {
+        $payload = $this->identityPayload(register: true);
+
         try {
-            $response = $this->send('verify-license', $this->identityPayload(), 'license');
+            $response = $this->send('verify-license', $payload, 'license');
         } catch (\Throwable $exception) {
             // Distinct from a genuine "invalid" verdict — LicenseVerifier checks for
             // this status so a network hiccup never overwrites a valid cached state.
@@ -43,6 +45,27 @@ class LicenseClient
                 'ok' => false,
                 'status' => 'unreachable',
                 'message' => 'License server gave no license answer (HTTP ' . $response->status() . ').',
+            ];
+        }
+
+        // Does this answer come from the provider that holds this install's
+        // signing secret? A forged "ok" from a look-alike API carries no valid
+        // signature. Either way the verdict becomes "unreachable", never
+        // "invalid": an unverifiable answer is an answer we did not get, so the
+        // stored state stands and nothing locks (see LicenseVerifier).
+        if (($signed = InstallSignature::check($payload, $json)) === false) {
+            return [
+                'ok' => false,
+                'status' => 'unreachable',
+                'message' => 'License answer failed its signature check.',
+            ];
+        }
+
+        if ($signed === null && config('subandl.require_signed_response', false)) {
+            return [
+                'ok' => false,
+                'status' => 'unreachable',
+                'message' => 'License answer was not signed.',
             ];
         }
 
@@ -72,6 +95,11 @@ class LicenseClient
             'monthly_fee' => $json['monthly_fee'] ?? null,
             'payment_info' => $json['payment_info'] ?? null,
             'code_integrity_ok' => true,
+            // Whether this answer's signature was verified against the
+            // install's own secret. Only a signed `ok` is allowed to clear a
+            // device challenge (see IdentityWatch::adjudicated()); null means
+            // the portal does not sign yet.
+            'signed' => $signed,
             'message' => $json['message'] ?? null,
             'raw' => $json,
         ];
@@ -168,11 +196,12 @@ class LicenseClient
         $feature = str_ends_with($module, '-status') ? substr($module, 0, -7) : $module;
 
         try {
-            $response = $this->send('feature-status', [
+            $response = $this->send('feature-status', InstallSignature::sign([
                 'software' => config('subandl.software_slug'),
                 'license_key' => LicenseState::resolveLicenseKey(),
+                'device_id' => InstallationIdentity::current()->installation_uuid,
                 'feature' => $feature,
-            ], 'license');
+            ]), 'license');
         } catch (ConnectionException $exception) {
             return [
                 'ok' => false,
@@ -204,27 +233,62 @@ class LicenseClient
      * software + license_key + device binding, shared by every identity-bound call
      * (verify, update check, backup upload).
      */
-    public function identityPayload(): array
+    public function identityPayload(bool $register = false): array
     {
-        return [
+        $request = app()->runningInConsole() ? null : request();
+        $serial = DeviceSerial::get();
+
+        return InstallSignature::sign([
             'software' => config('subandl.software_slug'),
             'license_key' => LicenseState::resolveLicenseKey(),
             'client_name' => (string) config('subandl.client_name', config('app.name', 'Laravel Application')),
             'date' => now()->toDateString(),
             'device_id' => InstallationIdentity::current()->installation_uuid,
-            // APP_URL's / the request's real domain; null on a local install,
-            // also from cron (see IdentityWatch::bindingDomain).
-            'domain' => IdentityWatch::bindingDomain(app()->runningInConsole() ? null : request()),
+            // Where this install considers itself bound: an observed host, else
+            // the database's binding. Never APP_URL once bound — see
+            // IdentityWatch::bindingDomain(). null on a local install.
+            'domain' => IdentityWatch::bindingDomain($request),
+            // The host a signed-in user is ACTUALLY on, unfiltered (a local one
+            // such as 127.0.0.1 included), or null for a guest page or cron.
+            // Observed, not configured, so it cannot be set from .env — this is
+            // the field the provider should bind and enforce a domain on.
+            'observed_host' => IdentityWatch::trustedHost($request),
+            // What APP_URL claims, for the provider's records only. The provider
+            // flags a divergence from observed_host rather than rejecting it: a
+            // legitimate reverse proxy or CDN produces one too.
+            'configured_host' => IdentityWatch::configuredHost(),
+            // The binding already stored here, so the provider can see its own
+            // record and this install's agree.
+            'bound_host' => IdentityWatch::boundHost(),
             // This machine (a hash of its serial, see IdentityWatch::device()),
             // for a provider that binds the device as well as the device_id.
             'device_fingerprint' => IdentityWatch::device(),
             // The serial itself, as the License page shows it: the provider binds
             // a local install to it (a live one to its domain).
-            'device_serial' => DeviceSerial::get(),
+            'device_serial' => $serial,
+            // No serial could be read (exec disabled, open_basedir, a container
+            // image's shared machine-id). This install's own device check is
+            // then switched off, by design, so that a tightened-up host never
+            // locks a paying customer out -- which also means a copy placed on
+            // such a host loses its device check. Carried so the provider can
+            // compensate: hold these installs to a strict single-domain
+            // binding, and surface them for review.
+            'serial_unavailable' => $serial === null,
             'environment' => IdentityWatch::environment(),
-            // 2 = understands billing summaries and locked update previews.
-            'api_version' => 2,
-        ];
+            // Something this install noticed but will not rule on alone, for
+            // the provider to decide: 'device_changed' = a live domain whose
+            // machine is not the bound one (a hosting migration, or a copy —
+            // only the portal's own records can tell). Answer `ok` and the
+            // device is re-baselined here; answer device_mismatch and it
+            // locks. null when there is nothing to settle.
+            'challenge' => IdentityWatch::challengeReason(),
+            // What the install is bound to, so the provider can see what the
+            // challenge is actually about.
+            'bound_device_fingerprint' => IdentityWatch::boundDevice(),
+            // 3 = signs its payloads and verifies signed answers, and reports
+            // observed_host / configured_host / serial_unavailable / challenge.
+            'api_version' => 3,
+        ], $register);
     }
 
     public function url(string $endpoint): string
@@ -280,6 +344,12 @@ class LicenseClient
             'ok' => 'active',
             'expired', 'maintenance_expired' => 'expired',
             'access_denied', 'device_mismatch', 'domain_mismatch' => 'tampered',
+            // The provider could not verify our request's signature. That is a
+            // failure to establish trust, not a verdict on the license, so it
+            // must read as "not reached" and leave the stored state alone — a
+            // clock skew or an encoding slip would otherwise lock a paying
+            // customer out as "invalid".
+            'bad_signature' => 'unreachable',
             default => 'invalid',
         };
     }

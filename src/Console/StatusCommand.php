@@ -31,7 +31,16 @@ class StatusCommand extends Command
             ['Device ID', InstallationIdentity::current()->installation_uuid],
             ['Device serial', DeviceSerial::get() ?? 'unavailable (host name + folder used)'],
             ['Licensed domain', IdentityWatch::boundHost() ?? 'not bound yet'],
+            // APP_URL is shown because it is a common source of confusion, and
+            // listed as ignored because it genuinely is: nothing in the identity
+            // or tamper checks reads it once a domain is bound.
+            ['APP_URL host', (IdentityWatch::configuredHost() ?? '-') . ' (not used for licensing)'],
+            ['Signed answers', InstallationIdentity::current()->secret_registered_at
+                ? 'yes, since ' . InstallationIdentity::current()->secret_registered_at->toDateTimeString()
+                : 'not registered with the provider yet'],
             ['Tamper', IdentityWatch::tamperReason() ?? 'none (browser-side check runs per request)'],
+            ['Open challenge', IdentityWatch::challengeReason() ?? 'none'],
+            ['Licensed device', IdentityWatch::boundDevice() ?? 'not bound yet'],
             ['License key', $key === '' ? '-' : substr($key, 0, 4) . str_repeat('*', max(0, strlen($key) - 8)) . substr($key, -4)],
             ['Status', $state->status . ($state->isUsable() ? ' (usable)' : ' (NOT usable)')],
             ['Subscription', $state->subscription_type ?? '-'],

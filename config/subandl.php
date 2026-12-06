@@ -85,6 +85,27 @@ return [
     'verify_on_identity_change' => true,
     'identity_check_timeout' => 5,
 
+    // Reject a license answer that carries no HMAC signature (see
+    // InstallSignature). An answer whose signature is WRONG is always
+    // rejected, whatever this is set to.
+    //
+    // Keep it false until the portal signs its answers — otherwise every
+    // check reads as "unreachable" and installs run on their stored state.
+    // Turn it on once /api/verify-license returns `signature`, and a copy can
+    // no longer be freed by pointing provider_url at a look-alike API that
+    // answers `{"license_valid": true}`.
+    'require_signed_response' => env('SUBANDL_REQUIRE_SIGNED_RESPONSE', false),
+
+    // How long to wait before putting an open challenge to the portal again.
+    // A challenge is raised when a LIVE install runs on a device other than the
+    // one it is bound to: a hosting migration and a second copy look identical
+    // from here, so the portal rules on it instead of this code locking.
+    //
+    // Nothing locks while a challenge is open, and a portal that does not sign
+    // its answers can never close one, so this is the floor on how often a page
+    // load may become a provider call. Minimum 5.
+    'challenge_retry_minutes' => 60,
+
     // POST /subandl/webhook: the provider calls it right after a payment, due
     // or block changes, and the app re-verifies the license at once. Signed
     // with the license key; throttled to one re-check per throttle_seconds.

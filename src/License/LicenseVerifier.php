@@ -106,6 +106,18 @@ class LicenseVerifier
         // identity from now on (see IdentityWatch).
         app(IdentityWatch::class)->remember(request());
 
+        // A device challenge was raised on a live domain and the provider said
+        // yes, with a signature this install could verify: this machine is the
+        // licensed one now (a hosting migration, a rebuilt container, a
+        // restored backup). A refusal needs nothing done here -- it arrives as
+        // device_mismatch, which maps to `tampered` and locks on its own.
+        //
+        // The signature is the whole basis for trusting this: without it a
+        // look-alike API could clear the device binding by answering "ok".
+        if ($result['ok'] && ($result['signed'] ?? null) === true) {
+            app(IdentityWatch::class)->adjudicated();
+        }
+
         // The provider accepted this machine as a local installation (the license
         // was revoked and re-bound to "localhost" there): a live domain left in a
         // database copied from the live site is no longer this install's binding.
