@@ -106,6 +106,13 @@ return [
     // load may become a provider call. Minimum 5.
     'challenge_retry_minutes' => 60,
 
+    // How long the provider's acceptance of local access counts for, before it
+    // is asked again. A live-licensed install opened on a local address
+    // (http://bmspos.localhost/, 127.0.0.1, a hosts alias) from the machine it
+    // is bound to is not tampering -- the provider confirms it, and this is
+    // only how long that answer is remembered so the notice stops showing.
+    'local_access_confirm_hours' => 24,
+
     // POST /subandl/webhook: the provider calls it right after a payment, due
     // or block changes, and the app re-verifies the license at once. Signed
     // with the license key; throttled to one re-check per throttle_seconds.

@@ -167,12 +167,16 @@ Every step is written to the **activity log** (`license_activity_logs`), which a
 
 The install counts as **tampered**, and access pauses with the reason on screen, when:
 
-- it is licensed for a public domain but is browsed locally (a copy of the live site opened on `localhost` or an IP), or
+- it is licensed for a public domain, is browsed locally, **and the machine is not the one it is licensed to** (a copy of the live site opened on `localhost` or an IP elsewhere), or
 - it is running **locally** on a device whose serial is another machine's.
 
-Both are cases with no live domain, so the portal has nothing to match the install against and the device has to be enforced here. **A local install therefore stays bound to its device, as before.**
+Both are cases with no live domain, so the portal has nothing to match the install against and the device must be enforced here. **A local install therefore stays bound to its device, as before.**
 
-A device change on a **live** domain is not decided here any more — it is raised as a **challenge** (`challenge: "device_changed"`) for the portal, which holds the domain binding and the branch count and so can tell a hosting migration, a rebuilt container or a restored backup from a second copy. The portal's signed `ok` re-baselines the device; its `device_mismatch` locks. Nothing locks while a challenge is open, and it is re-asked at most once per `challenge_retry_minutes` (60). The signature matters here: only an answer the install could verify may clear a device, or a look-alike API would clear it by replying `ok`.
+**Opening a live-licensed install on a local address is not tampering.** Reaching your own server through `http://bmspos.localhost/`, `127.0.0.1` or a hosts alias is normal for the owner, and on the machine the license is bound to it is plainly the same installation — the portal agrees, letting a domain-less request through on that machine's own serial. So the app keeps working and the widget shows a dismissible dialog saying the address is being confirmed; it disappears once the provider answers (`local_access_confirm_hours`, 24). Only **another** machine makes a local visit a copy, and that still locks at once.
+
+A signature cannot stand in for the serial here: a full copy brings the database, and the signing secret with it. The serial is the one thing a copy cannot carry — `DeviceSerial` keeps it in the system temp folder, never in the project. An install upgraded from before device serials has no `sn:` fingerprint, so nothing can vouch for its machine and a local visit still locks; the first ordinary page load re-baselines it (see `changed()`), after which it behaves as above.
+
+A device change on a **live** domain is not decided here any more — it is raised as a **challenge** (`challenge: "device_changed"`; local-address access is the other one, `local_host_on_live_license`) for the portal, which holds the domain binding and the branch count and so can tell a hosting migration, a rebuilt container or a restored backup from a second copy. The portal's signed `ok` re-baselines the device; its `device_mismatch` locks. Nothing locks while a challenge is open, and it is re-asked at most once per `challenge_retry_minutes` (60). The signature matters here: only an answer the install could verify may clear a device, or a look-alike API would clear it by replying `ok`.
 
 > **During rollout:** until the portal answers `challenge`, a **live** install is not device-locked — the question is asked and never resolves, and an unanswered question must not lock a paying customer out. Local installs are unaffected. See [PROVIDER-SPEC.md](PROVIDER-SPEC.md) §2b.
 

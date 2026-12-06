@@ -35,7 +35,7 @@ client can only report, it cannot adjudicate. (2) can only be closed by signing.
 | `device_fingerprint` | claim | `sn:` + SHA-1 of the serial, else host+folder hash. |
 | `serial_unavailable` | claim | `true` when no serial could be read — the install's **own device check is off**. Hold these to a strict single domain and surface them for review. |
 | `environment` | claim | `live` / `local` |
-| `challenge` | **answer this** | `device_changed`, or `null`. A live install whose machine is not the one it is bound to. See below. |
+| `challenge` | **answer this** | `device_changed`, `local_host_on_live_license`, or `null`. See §2b and §2c. |
 | `bound_device_fingerprint` | claim | the device the install still thinks it is bound to |
 | `nonce`, `signed_at` | — | per-call, for the signature |
 | `install_signature` | — | HMAC over the payload (below) |
@@ -165,6 +165,24 @@ Two consequences worth being explicit about:
   lock a paying customer out. Local installs are unaffected: they are still
   enforced on the device by the client, because there is no live domain for
   you to judge them by.
+
+## 2c. Challenges — `challenge: "local_host_on_live_license"`
+
+**Nothing new to implement; worth logging.**
+
+A live-licensed install opened on a local address (`http://bmspos.localhost/`,
+`127.0.0.1`, a hosts alias) from the machine it is licensed to. The client used
+to call this tampering and lock on sight, which locked owners out of their own
+servers; it now only asks.
+
+`enforceHardware()` already answers it correctly — a domain-less request on a
+license bound to a live domain is let through on that machine's own serial, and
+refused as `domain_mismatch` otherwise — so no new rule is needed. Log it
+though: on a copied database this is the one case the client cannot tell apart
+by itself, so a run of them for one license is worth seeing.
+
+The client remembers an accepted answer for `local_access_confirm_hours` (24),
+so its dialog stops showing, then asks again.
 
 ## 3. Sign the answer
 

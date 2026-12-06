@@ -222,6 +222,9 @@ root.innerHTML = `
     <div class="sbw-modal sbw-paymodal" hidden>
         <div class="sbw-modal-card sbw-paycard" role="alertdialog" aria-modal="true" aria-labelledby="sbw-pay-title"></div>
     </div>
+    <div class="sbw-modal sbw-challengemodal" hidden>
+        <div class="sbw-modal-card sbw-challengecard" role="alertdialog" aria-modal="true" aria-labelledby="sbw-challenge-title"></div>
+    </div>
     <div class="sbw-banner" role="status" hidden></div>
     <div class="sbw-mini" role="status" aria-live="polite" hidden>
         <button type="button" class="sbw-mini-main" data-sbw="update-restore" title="Show details">
@@ -244,6 +247,14 @@ const payCard = $('.sbw-paycard');
 const banner = $('.sbw-banner');
 const noticeModal = $('.sbw-noticemodal');
 const noticeCard = $('.sbw-noticecard');
+const challengeModal = $('.sbw-challengemodal');
+const challengeCard = $('.sbw-challengecard');
+
+// The open challenge the user has dismissed on this page. Nothing is blocked
+// while a challenge is open, so "Got it" only quiets the dialog; it comes back
+// on the next page if the provider still has not answered, and disappears by
+// itself the moment it does.
+let challengeDismissed = null;
 const mini = $('.sbw-mini');
 
 // Minimized update: the modal is hidden and a small pill (bottom corner) keeps
@@ -582,6 +593,7 @@ function render() {
     $('.sbw-dot').hidden = !attention;
     $('.sbw-tab').classList.toggle('sbw-attention', !!state.payment);
     renderBanner();
+    renderChallenge();
 }
 
 const NOTICE_HERO = { info: '', success: 'sbw-hero-ok', warning: 'sbw-hero-warn', danger: 'sbw-hero-danger' };
@@ -637,6 +649,70 @@ function hideNoticeModal() {
     noticeShown = null;
     noticeModal.hidden = true;
     if (state) render();
+}
+
+/* The provider is being asked about something this installation noticed but
+   will not rule on alone (see IdentityWatch::challengeReason()):
+
+     local_host_on_live_license — a live-licensed install opened on a local
+         address from the machine it is licensed to. Normal when the owner
+         reaches their own server through http://…localhost/, 127.0.0.1 or a
+         hosts alias, so it does NOT block: the app stays usable and this says
+         what is happening.
+     device_changed — the machine changed under a live license (a hosting
+         move, a rebuilt container, a restored backup).
+
+   Nothing here gates access. The dialog goes away on its own once the
+   provider answers, because `challenge` then stops being sent. */
+
+const CHALLENGE_TEXT = {
+    local_host_on_live_license: {
+        title: 'Confirming this address',
+        body: (l) => `This software is licensed for <strong>${esc(l.licensed_domain || 'its registered domain')}</strong> and you have opened it on <strong>${esc(l.challenge_host || 'a local address')}</strong>. Because it is running on the licensed computer, it keeps working normally — we are only confirming the address with the provider.`,
+    },
+    device_changed: {
+        title: 'Confirming this computer',
+        body: () => 'This installation is running on a different computer than the one it was licensed on — usual after a server move or a restore. It keeps working while the provider confirms it.',
+    },
+};
+
+function renderChallenge() {
+    const lic = state?.license;
+    const challenge = lic?.challenge || null;
+
+    if (challenge !== challengeDismissed) challengeDismissed = null;
+
+    const copy = challenge ? CHALLENGE_TEXT[challenge] : null;
+    const show = !!copy
+        && challenge !== challengeDismissed
+        && !pageMode
+        && modal.hidden
+        && payModal.hidden
+        && noticeModal.hidden
+        && !panelOpen;
+
+    if (!show) {
+        challengeModal.hidden = true;
+
+        return;
+    }
+
+    challengeCard.innerHTML = `
+        <div class="sbw-hero">
+            <span class="sbw-hero-icon">${icons.shield}</span>
+            <div>
+                <p class="sbw-hero-kicker">License check</p>
+                <h2 id="sbw-challenge-title">${esc(copy.title)}</h2>
+            </div>
+        </div>
+        <div class="sbw-modal-body">
+            <p>${copy.body(lic)}</p>
+            <p class="sbw-muted">Nothing is blocked. This message disappears once the provider answers.</p>
+            <div class="sbw-actions">
+                <button type="button" class="sbw-btn sbw-btn-lg" data-sbw="challenge-ok">Got it</button>
+            </div>
+        </div>`;
+    challengeModal.hidden = false;
 }
 
 // Stays on screen while payment is late, whatever "Later" was pressed —
@@ -1663,6 +1739,11 @@ root.addEventListener('click', (event) => {
             hideModal();
             openPanel('license');
             break;
+        case 'challenge-ok':
+            challengeDismissed = state?.license?.challenge || null;
+            challengeModal.hidden = true;
+
+            return;
         case 'notice-ok':
             hideNoticeModal();
             autoPrompt();

@@ -251,7 +251,20 @@ class IdentityWatch
 
         $known = self::domain($installation->domain);
         $request = self::browserRequest();
-        if ($known !== null && $request && self::isLocal($request->getHost())) {
+        if ($known !== null && $request && self::isLocal($request->getHost()) && ! self::deviceVouched($installation)) {
+            // Licensed for a live domain and opened on a local host. On the
+            // machine it is bound to that is the same installation reached
+            // through a local address (http://bmspos.localhost/, 127.0.0.1, a
+            // hosts alias) -- normal for the owner, and the provider agrees:
+            // it lets a domain-less request through on the bound machine's own
+            // serial. Only ANOTHER machine makes it a copy, and that is what
+            // deviceVouched() distinguishes. When the serial cannot be read
+            // nothing can vouch for the machine, so it still locks.
+            //
+            // A signature cannot stand in for this: a full copy carries the
+            // database, and the signing secret with it. The serial is what a
+            // copy cannot bring along (DeviceSerial keeps it in the system
+            // temp folder, never in the project).
             return self::$tamper = "This installation is licensed for {$known}, but it is running on {$request->getHost()} (local).";
         }
 
@@ -296,7 +309,33 @@ class IdentityWatch
             return self::$challenge = 'device_changed';
         }
 
+        // Licensed live, opened on a local address, on the bound machine. Not
+        // tampering (see tamperReason()), but worth the provider's confirmation
+        // -- and worth telling the user, since on a copied database this is the
+        // one case that looks identical from here. Nothing is blocked while it
+        // is open; once the provider answers, confirmedLocalAccess() stops it
+        // being asked again so the notice does not nag.
+        $request = self::browserRequest();
+        if (self::domain($installation->domain) !== null
+            && $request
+            && self::isLocal($request->getHost())
+            && self::deviceVouched($installation)
+            && ! self::confirmedLocalAccess($request)) {
+            return self::$challenge = 'local_host_on_live_license';
+        }
+
         return self::$challenge = null;
+    }
+
+    /** Cache key for "the provider accepted local access from this machine on this host". */
+    private static function localAccessKey(Request $request): string
+    {
+        return 'subandl:local-access:' . sha1(self::device() . '|' . strtolower($request->getHost()));
+    }
+
+    private static function confirmedLocalAccess(Request $request): bool
+    {
+        return (bool) Cache::get(self::localAccessKey($request));
     }
 
     /** The device fingerprint the install is bound to, as stored; null if none. */
@@ -326,6 +365,21 @@ class IdentityWatch
     }
 
     /**
+     * This machine can be positively confirmed as the one the install is bound
+     * to -- the opposite of deviceChanged(), and not merely its negation: both
+     * are false when no serial can be read, because then nothing is known
+     * either way.
+     */
+    private static function deviceVouched(LicenseInstallation $installation): bool
+    {
+        $stored = (string) $installation->fingerprint;
+
+        return str_starts_with($stored, self::SERIAL_PREFIX)
+            && DeviceSerial::get() !== null
+            && $stored === self::device();
+    }
+
+    /**
      * The portal answered `ok` to a challenge, with a signature this install
      * could verify: this machine is the licensed one from now on.
      *
@@ -339,16 +393,33 @@ class IdentityWatch
             return;
         }
 
-        $installation = InstallationIdentity::current();
+        $challenge = self::challengeReason();
 
-        if (! self::deviceChanged($installation)) {
+        if ($challenge === null) {
             return;
         }
 
-        $previous = (string) $installation->fingerprint;
-        $installation->forceFill(['fingerprint' => self::device()])->save();
+        $installation = InstallationIdentity::current();
 
-        ActivityLog::record('license', true, "Provider approved this device for the license (was {$previous}).");
+        if ($challenge === 'device_changed' && self::deviceChanged($installation)) {
+            $previous = (string) $installation->fingerprint;
+            $installation->forceFill(['fingerprint' => self::device()])->save();
+
+            ActivityLog::record('license', true, "Provider approved this device for the license (was {$previous}).");
+        }
+
+        if ($challenge === 'local_host_on_live_license' && ($request = self::browserRequest())) {
+            // Remember the answer, or every page load would ask again and the
+            // notice would never clear. Only how often we ASK -- the provider
+            // still decides, on each call it does get.
+            Cache::put(
+                self::localAccessKey($request),
+                true,
+                now()->addHours(max(1, (int) config('subandl.local_access_confirm_hours', 24)))
+            );
+
+            ActivityLog::record('license', true, "Provider accepted local access from {$request->getHost()} on the licensed machine.");
+        }
 
         self::$tamperChecked = false;
         self::$challengeChecked = false;

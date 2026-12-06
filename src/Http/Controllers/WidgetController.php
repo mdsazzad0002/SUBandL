@@ -57,6 +57,14 @@ class WidgetController extends Controller
                 'needs_redirect' => $state->needsSubscriptionRedirect(),
                 'redirect_url' => route($state->redirectRouteName()),
                 'allowed_paths' => array_values((array) config('subandl.allowed_when_invalid', [])),
+
+                // Something the provider has yet to rule on. Nothing is
+                // blocked while it is open -- the widget says so in a dialog
+                // the user can dismiss, and it disappears by itself once the
+                // provider answers (see IdentityWatch::challengeReason()).
+                'challenge' => \SUBandL\License\IdentityWatch::challengeReason(),
+                'challenge_host' => request()->getHost(),
+                'licensed_domain' => \SUBandL\License\IdentityWatch::boundHost(),
             ],
 
             // Set for one browser per ServerHealth window: it checks whether the
