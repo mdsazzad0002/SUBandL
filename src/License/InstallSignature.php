@@ -99,10 +99,6 @@ class InstallSignature
         $given = (string) ($json['signature'] ?? '');
         $nonce = (string) ($payload['nonce'] ?? '');
 
-        if ($given === '' || $nonce === '') {
-            return null;
-        }
-
         try {
             $installation = InstallationIdentity::current();
         } catch (\Throwable $e) {
@@ -112,6 +108,22 @@ class InstallSignature
         $secret = (string) $installation->signing_secret;
 
         if ($secret === '') {
+            return null;
+        }
+
+        // The provider holds no secret for this install, whatever this install
+        // believes. That happens when a registering call was refused and the
+        // provider discarded the secret after signing the refusal with it: this
+        // install marked itself registered and would never offer one again.
+        // Forget the registration so the next call carries the secret.
+        if (($json['needs_secret'] ?? false) && $installation->secret_registered_at !== null) {
+            $installation->forceFill(['secret_registered_at' => null])->save();
+            ActivityLog::record('license', true, 'Provider has no signing secret for this installation; it will be sent again.');
+
+            return null;
+        }
+
+        if ($given === '' || $nonce === '') {
             return null;
         }
 
