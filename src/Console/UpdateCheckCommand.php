@@ -59,6 +59,14 @@ class UpdateCheckCommand extends Command
             default => 'Up to date (v' . config('subandl.version') . ').',
         });
 
+        // A refused license (blocked / unpaid / unknown): lock now, not at the
+        // next scheduled license check.
+        if ($verified = $subandl->confirmRefusal($check)) {
+            $this->warn('The provider refused the license: ' . ($check['message'] ?? '') . " Re-verified: {$verified->effectiveStatus()}.");
+
+            return self::SUCCESS;
+        }
+
         // By default a new version is only announced (the widget's update modal);
         // the customer applies it. auto_apply installs it from here unattended.
         if (! config('subandl.update_auto_apply', false) || ($check['locked'] ?? false)) {

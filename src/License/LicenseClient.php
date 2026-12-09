@@ -125,6 +125,24 @@ class LicenseClient
 
         NoticeStore::recordFrom($json);
 
+        // The provider refused the LICENSE itself (blocked, unpaid past grace,
+        // unknown key, another device/domain). Older providers send these with
+        // license_valid: true, which used to read as "up to date": the check
+        // said nothing and the app stayed open. It is a verdict on the license,
+        // so the caller re-verifies (see licenseRefused()) and the app locks.
+        $apiStatus = (string) ($json['status'] ?? '');
+        if (in_array($apiStatus, self::LICENSE_REFUSALS, true)) {
+            return [
+                'ok' => false,
+                'license_refused' => true,
+                'status' => $this->mapStatus($apiStatus),
+                'update_available' => false,
+                'latest_version' => null,
+                'message' => self::refusalMessage($apiStatus, $json['message'] ?? null),
+                'raw' => $json,
+            ];
+        }
+
         $latestVersion = $json['latest_version'] ?? null;
 
         // The provider's `update_available` flag has been observed out of sync with
@@ -338,12 +356,41 @@ class LicenseClient
         return HttpClient::request()->acceptJson()->timeout((int) config('subandl.http_timeout', 15));
     }
 
+    /**
+     * Update-check answers that are a verdict on the license, not on updates.
+     * maintenance_expired / update_subscription_required are NOT here: they
+     * only withhold new versions, the app itself stays usable.
+     */
+    private const LICENSE_REFUSALS = [
+        'access_denied', 'expired', 'invalid_license', 'not_found', 'device_mismatch', 'domain_mismatch',
+    ];
+
+    /** The provider's message, unless it is a bare code word such as "access denied". */
+    private static function refusalMessage(string $apiStatus, mixed $message): string
+    {
+        $message = is_string($message) ? trim($message) : '';
+
+        if ($message !== '' && ! in_array(strtolower($message), ['access denied', 'expired', 'access_denied'], true)) {
+            return $message;
+        }
+
+        return match ($apiStatus) {
+            'access_denied' => 'This license has been blocked by the provider. Please contact your provider.',
+            'expired' => 'The subscription has expired. Please pay the due amount to continue.',
+            'device_mismatch', 'domain_mismatch' => 'This license is bound to another installation.',
+            default => 'The license is not valid.',
+        };
+    }
+
     private function mapStatus(string $apiStatus): string
     {
         return match ($apiStatus) {
             'ok' => 'active',
             'expired', 'maintenance_expired' => 'expired',
-            'access_denied', 'device_mismatch', 'domain_mismatch' => 'tampered',
+            // A manual block by the provider. Not "tampered": nothing about the
+            // install is wrong, the provider switched it off.
+            'access_denied' => 'blocked',
+            'device_mismatch', 'domain_mismatch' => 'tampered',
             // The provider could not verify our request's signature. That is a
             // failure to establish trust, not a verdict on the license, so it
             // must read as "not reached" and leave the stored state alone — a

@@ -25,6 +25,27 @@ class LicenseVerifier
     ) {
     }
 
+    /**
+     * Another provider call (the update check) refused the license itself:
+     * blocked, unpaid past grace, unknown key, another device. Re-verify now
+     * so the stored state — and with it EnsureLicenseValid — follows at once,
+     * instead of an update check that "says nothing" while the app stays open.
+     *
+     * The verdict still comes from the license endpoint, with its signature
+     * check, never from the update answer itself. Null when there was no
+     * refusal; otherwise the state after the re-verification.
+     */
+    public function confirmRefusal(array $check): ?LicenseState
+    {
+        if (! ($check['license_refused'] ?? false)) {
+            return null;
+        }
+
+        ActivityLog::record('license', false, 'Update check refused the license (' . ($check['message'] ?? 'no reason given') . '); re-verifying.');
+
+        return $this->refresh(force: true);
+    }
+
     public function refresh(bool $force = false): LicenseState
     {
         $state = LicenseState::current();

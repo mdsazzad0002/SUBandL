@@ -120,9 +120,15 @@ return [
     // POST /subandl/webhook: the provider calls it right after a payment, due
     // or block changes, and the app re-verifies the license at once. Signed
     // with the license key; throttled to one re-check per throttle_seconds.
+    // A call whose signature does not match the saved key (typed in another
+    // case, stray spaces) still re-checks, at most once per
+    // unsigned_refresh_minutes (0 = refuse it). The call carries no data, and
+    // the provider's answer is signature-checked on its own, so the worst a
+    // forged call can do is cause one extra check per interval.
     'webhook' => [
         'enabled' => true,
         'throttle_seconds' => 10,
+        'unsigned_refresh_minutes' => 5,
     ],
 
     // Minimum gap between two automatic update checks.

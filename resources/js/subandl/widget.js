@@ -1541,6 +1541,14 @@ async function checkUpdate() {
         ? { tone: data.update_available ? 'info' : 'ok', text: data.update_available ? `v${data.latest_version} is available.` : 'You are running the latest version.' }
         : { tone: 'bad', text: data?.message || 'Could not reach the update server.' };
 
+    // The provider refused the license and the re-verification locked it:
+    // leave the page now (refresh() below would too, a moment later).
+    if (data?.license_blocked && data.redirect) {
+        render();
+        window.location.assign(data.redirect);
+        return;
+    }
+
     modalDismissedFor = null;
     if (data?.update_available) store.set(UPDATE_SNOOZE_KEY + data.latest_version, 0);
     await refresh(true);

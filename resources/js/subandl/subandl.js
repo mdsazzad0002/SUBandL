@@ -13,6 +13,7 @@ export const STATUS_TONES = {
     expired: 'warn',
     unverified: 'warn',
     invalid: 'bad',
+    blocked: 'bad',
     tampered: 'bad',
 };
 

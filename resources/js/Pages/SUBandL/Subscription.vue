@@ -57,7 +57,8 @@ const checkUpdate = () => withBusy('check', async () => {
     const d = await api.checkUpdate();
     say(d.update_available
         ? `Version ${d.latest_version} is available.${d.changelog ? '\n' + d.changelog : ''}`
-        : (d.message || 'You are on the latest version.'), d.update_available ? 'warn' : 'ok');
+        : (d.message || 'You are on the latest version.'), d.ok === false ? 'bad' : (d.update_available ? 'warn' : 'ok'));
+    if (d.license_blocked && d.redirect) { window.location.assign(d.redirect); return; }
     loadStatus();
 });
 

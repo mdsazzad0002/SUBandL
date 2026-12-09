@@ -314,6 +314,18 @@ class SubscriptionController extends Controller
         $state->last_update_check_at = now();
         $state->save();
 
+        // The provider refused the license on the update check: confirm it on
+        // the license endpoint now, so the app locks at once instead of
+        // waiting for the next scheduled verification, and send the browser
+        // where the middleware will send the next page anyway.
+        if ($verified = app(LicenseVerifier::class)->confirmRefusal($result)) {
+            $result['license_blocked'] = ! $verified->isUsable();
+            $result['status'] = $verified->effectiveStatus();
+            if ($result['license_blocked']) {
+                $result['redirect'] = route($verified->redirectRouteName());
+            }
+        }
+
         unset($result['raw']);
 
         return response()->json($result);

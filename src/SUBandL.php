@@ -89,6 +89,12 @@ class SUBandL
         return $this->client->checkForUpdate($this->version());
     }
 
+    /** Re-verify when an update check refused the license (see LicenseVerifier::confirmRefusal()). */
+    public function confirmRefusal(array $check): ?LicenseState
+    {
+        return $this->verifier->confirmRefusal($check);
+    }
+
     /**
      * Applies exactly ONE pending version step, under the lock shared by the
      * scheduled checker and the "Run Update" button.
