@@ -2229,13 +2229,25 @@ class UpdateApplier
     private function runArtisan(string $command, ?callable $onOutput = null): array
     {
         $binary = CliPhpBinary::resolve();
-        $process = Process::fromShellCommandline(
-            escapeshellarg($binary) . ' ' . escapeshellarg(base_path('artisan')) . ' ' . $command,
-            base_path()
-        );
-        $process->setTimeout(600);
+        $process = null;
+
+        // Shared hosts (cPanel, Plesk, CyberPanel) commonly disable proc_open,
+        // and Symfony's Process throws from its constructor when it is missing.
+        // Checking first keeps that out of the update's failure path.
+        if (! Platform::functionEnabled('proc_open')) {
+            return $this->runArtisanInProcess(
+                $command,
+                "[proc_open is disabled on this server; ran in-process]\n",
+                $onOutput
+            );
+        }
 
         try {
+            $process = Process::fromShellCommandline(
+                escapeshellarg($binary) . ' ' . escapeshellarg(base_path('artisan')) . ' ' . $command,
+                base_path()
+            );
+            $process->setTimeout(600);
             $process->run($onOutput ? fn ($type, $chunk) => $onOutput($chunk) : null);
             $output = $process->getOutput() . $process->getErrorOutput();
 
@@ -2256,14 +2268,29 @@ class UpdateApplier
             }
 
             $prefix = "[{$binary} unusable (exit {$process->getExitCode()}): " . trim($output) . "; ran in-process]\n";
-        } catch (\Symfony\Component\Process\Exception\RuntimeException $e) {
-            // proc_open disabled on the host (not a timeout) — fall back to in-process.
+        } catch (\Symfony\Component\Process\Exception\ExceptionInterface $e) {
+            // A real timeout is a failure; anything else about the subprocess
+            // (proc_open unavailable, bad command line) falls back to
+            // in-process so the update still goes through.
             if ($e instanceof \Symfony\Component\Process\Exception\ProcessTimedOutException) {
                 return [false, $process->getOutput() . $process->getErrorOutput() . "\nTimed out."];
             }
 
             $prefix = "[subprocess unavailable: {$e->getMessage()}; ran in-process]\n";
         }
+
+        return $this->runArtisanInProcess($command, $prefix, $onOutput);
+    }
+
+    /**
+     * Runs the command inside this request, for hosts that cannot spawn a
+     * PHP subprocess at all.
+     *
+     * @return array{0: bool, 1: string}
+     */
+    private function runArtisanInProcess(string $command, string $prefix, ?callable $onOutput = null): array
+    {
+        Platform::allowLongRunning();
 
         try {
             $ok = Artisan::call($command) === 0;
