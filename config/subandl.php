@@ -352,8 +352,16 @@ return [
         'background_backup' => (bool) env('SUBANDL_UPDATE_BACKGROUND_BACKUP', true),
 
         // Also download a new version's package in the background as soon as
-        // an update check finds it (the update then skips the download).
+        // an update check finds it (the update then skips the download). Only
+        // for providers that send a checksum: without one a corrected release
+        // of the same version could not be told from the old download.
         'prefetch' => (bool) env('SUBANDL_UPDATE_PREFETCH', false),
+
+        // Keep the files an update replaces until the new version has started.
+        // If it does not start, they are put back before the database changes:
+        // by the updater, by the update window through public/subandl-rescue.php,
+        // or by `php subandl-rescue.php` in the project folder.
+        'rescue' => (bool) env('SUBANDL_UPDATE_RESCUE', true),
 
         // A backup already running when an update starts (scheduler, the
         // "Backup now" button) is waited for this long instead of rejecting

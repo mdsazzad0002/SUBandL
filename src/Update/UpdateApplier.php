@@ -9,8 +9,9 @@ use SUBandL\Models\ActivityLog;
 use SUBandL\Models\LicenseState;
 use SUBandL\Models\UpdateHistory;
 use SUBandL\Support\BackgroundArtisan;
-use SUBandL\Support\HttpClient;
 use SUBandL\Support\CliPhpBinary;
+use SUBandL\Support\HttpClient;
+use SUBandL\Support\PackageCheck;
 use SUBandL\Support\Platform;
 use SUBandL\Support\UpdateNotice;
 use Symfony\Component\Console\Output\BufferedOutput;
@@ -58,6 +59,9 @@ class UpdateApplier
     /** While prefetch() works through several versions: versions, sizes, index, done (bytes of the finished ones). */
     private ?array $queue = null;
 
+    /** Keeps the files this update replaces (null: switched off, or not merging). */
+    private ?Rescue $rescue = null;
+
     public function __construct(private readonly BackupService $backupService)
     {
     }
@@ -70,6 +74,12 @@ class UpdateApplier
     public function isRunning(?LicenseState $state = null): bool
     {
         $state ??= LicenseState::current();
+        try {
+            $this->recordRescue();
+            $state->refresh();
+        } catch (\Throwable $e) {
+            report($e);
+        }
 
         if (! $state->update_running) {
             return false;
@@ -176,8 +186,45 @@ class UpdateApplier
             'phase' => 'backup',
             'info' => $updateInfo,
             'from_version' => (string) config('subandl.version', '1.0.0'),
+            'started_at' => time(),
+            'rescue_token' => bin2hex(random_bytes(24)),
             'touched_at' => time(),
         ]);
+    }
+
+    /**
+     * What the browser needs to undo $run when the app stops answering: the
+     * script's address and the update's one-time token. Null while there is
+     * nothing to undo.
+     *
+     * @return array{path: string, token: string}|null
+     */
+    public function rescueTicket(string $run): ?array
+    {
+        $job = $this->loadJob();
+        if ($job === null || $job['run'] !== $run || empty($job['rescue_token']) || empty($job['rescue'])) {
+            return null;
+        }
+
+        // A path, not a full URL: behind a proxy the app may not know it is on https.
+        return ['path' => rtrim(request()->getBasePath(), '/') . '/' . Rescue::SCRIPT, 'token' => $job['rescue_token']];
+    }
+
+    /** Records an update that the rescue script undid while the app could not run. */
+    private function recordRescue(): void
+    {
+        $report = Rescue::takeReport();
+        if ($report === null) {
+            return;
+        }
+
+        LicenseState::current()->forceFill([
+            'update_running' => false,
+            'last_update_status' => 'failed',
+            'last_update_message' => $report['message'],
+        ])->save();
+        UpdateHistory::create(['ok' => false, 'from_version' => $report['from'] ?? null, 'to_version' => $report['to'] ?? null, 'message' => $report['message']]);
+        ActivityLog::record('update', false, $report['message']);
     }
 
     /**
@@ -377,6 +424,7 @@ class UpdateApplier
                     break;
 
                 case 'merge':
+                    $this->startRescue($job);
                     $merge = $this->mergePackage($job, $deadline);
                     if ($merge === null) {
                         return null;
@@ -395,6 +443,15 @@ class UpdateApplier
                     }
 
                     $job['removed'] = $this->applyRemoveManifest();
+
+                    // The database is untouched so far: if the new version does not
+                    // even start, finish() puts the old files back.
+                    if ($broken = $this->brokenAfterMerge($job)) {
+                        UpdateProgress::fail('merge', $broken);
+
+                        return ['ok' => false, 'extracted' => true, 'message' => $broken, 'backup_path' => $job['backup_id'] ?? null];
+                    }
+
                     UpdateProgress::done('merge', $this->mergeSummary($merge) . ($job['removed'] ? ', ' . count($job['removed']) . ' removed' : '') . '.');
                     $job['phase'] = 'migrate';
                     break;
@@ -430,6 +487,10 @@ class UpdateApplier
                         is_array($job['info']['commands'] ?? null) ? $job['info']['commands'] : [],
                         (array) config('subandl.update.after_update_commands', []),
                     ), fn ($c) => is_string($c) && trim($c) !== ''));
+
+                    if (! empty($job['rescue']) && config('subandl.update.run_migrations', true) && $this->pendingMigrationCount() !== 0) {
+                        $this->rescue()->databaseChanges();
+                    }
 
                     $migration = $this->runMigrations(count($job['commands']) > 0);
                     $job['migration_output'] = mb_substr($migration['output'], -20000);
@@ -514,12 +575,26 @@ class UpdateApplier
         if (! $ok) {
             $this->discardStaged($job);
         }
+        if (! empty($job['rescue'])) {
+            if ($ok) {
+                $this->rescue()->finish();
+            } elseif ($undone = $this->rescue()->undo()) {
+                $result['message'] = rtrim($result['message'] ?? 'Update failed', '. ') . '. ' . ($undone['ok']
+                    ? 'The previous version was put back, so the site keeps running.'
+                    : $undone['message']);
+                if ($undone['ok']) {
+                    $result['extracted'] = false;
+                    $result['restored'] = true;
+                }
+            }
+        }
 
         $download = $job['download'] ?? [];
         if (! empty($download['part'])) {
             @unlink($download['part']);
         }
-        if (! empty($download['zip']) && ($ok || ! ($download['verified'] ?? false))) {
+        // Without a checksum nothing tells this package from a corrected one of the same version.
+        if (! empty($download['zip']) && ($ok || ! ($download['verified'] ?? false) || $this->expectedChecksum($updateInfo) === null)) {
             @unlink($download['zip']);
             @unlink($download['zip'] . '.json');
         }
@@ -559,6 +634,83 @@ class UpdateApplier
         event(new UpdateFinished($ok, $fromVersion, $toVersion, $result));
 
         return $result;
+    }
+
+    private function rescue(): Rescue
+    {
+        return $this->rescue ??= new Rescue(rtrim(base_path(), '/\\'));
+    }
+
+    /** From here on every file this update changes is kept, so it can be undone (see Rescue). */
+    private function startRescue(array &$job): void
+    {
+        if (! config('subandl.update.rescue', true) || empty($job['rescue_token'])) {
+            return;
+        }
+
+        $first = empty($job['rescue']);
+        $job['rescue'] = $this->rescue()->start(
+            (string) $job['run'],
+            (string) $job['rescue_token'],
+            (string) $job['from_version'],
+            (string) ($job['info']['latest_version'] ?? ''),
+            $this->stagingDir()
+        );
+        if ($first) {
+            $job['started_before'] = $this->appStarts()[0];
+            $this->saveJob($job);
+        }
+    }
+
+    /**
+     * Starts the merged app once in a process of its own. Only a site whose
+     * `php artisan` worked before the merge can fail this; where no process can
+     * be started the browser's next request is the test, and it calls the
+     * rescue script when that fails.
+     */
+    private function brokenAfterMerge(array $job): ?string
+    {
+        if (empty($job['rescue'])) {
+            return null;
+        }
+
+        // Laravel's lists of installed packages were built from the old vendor/.
+        foreach (['packages.php', 'services.php'] as $name) {
+            $cache = base_path('bootstrap/cache/' . $name);
+            if (is_file($cache) && is_writable(dirname($cache))) {
+                @unlink($cache);
+                self::forgetCompiled($cache);
+            }
+        }
+
+        if (($job['started_before'] ?? null) !== true) {
+            return null;
+        }
+        [$starts, $output] = $this->appStarts();
+
+        return $starts === false ? 'The new version does not start: ' . self::failureReason($output) : null;
+    }
+
+    /** @return array{0: bool|null, 1: string} whether `php artisan` starts (null: cannot be tested here), and its output */
+    private function appStarts(): array
+    {
+        foreach (['proc_open', 'popen', 'exec'] as $way) {
+            if (! Platform::functionEnabled($way) || ($way === 'popen' && ! Platform::functionEnabled('pclose'))) {
+                continue;
+            }
+
+            try {
+                // display_errors: a fatal error is otherwise only in the host's log.
+                $line = escapeshellarg(CliPhpBinary::resolve()) . ' -d display_errors=1 -d log_errors=0 ' . escapeshellarg(base_path('artisan')) . ' --version';
+                [$exitCode, $output] = $this->runShell($way, $line, null, 60);
+
+                return [$exitCode === 0, $output];
+            } catch (\Throwable $e) {
+                return [null, ''];
+            }
+        }
+
+        return [null, ''];
     }
 
     /**
@@ -694,7 +846,7 @@ class UpdateApplier
      */
     private function fetchPackage(array &$job, float $deadline): ?array
     {
-        $info = $job['info'];
+        $info = $job['info'] + ['not_before' => (int) ($job['started_at'] ?? time())];
 
         while (! isset($job['download'])) {
             $this->cleanupStaging($this->stagingDir());
@@ -792,6 +944,10 @@ class UpdateApplier
         $zip = $this->packagePath($info);
         $part = $zip . '.part';
         clearstatcache();
+        if (is_file($part) && ! $this->reusable($part, $info)) {
+            @unlink($part);
+            clearstatcache();
+        }
 
         return [
             'url' => (string) $info['download_url'],
@@ -1049,6 +1205,7 @@ class UpdateApplier
             if (! config('subandl.update.prefetch', false)
                 || ! ($check['ok'] ?? false) || ! ($check['update_available'] ?? false)
                 || ($check['locked'] ?? false) || empty($check['download_url'])
+                || $this->expectedChecksum($check) === null // could not be reused: see reusable()
                 || ! LicenseState::current()->updatesIncluded()
                 || $this->activeJob() || $this->prefetchRunning()
                 || $this->packageStatus((string) ($check['latest_version'] ?? ''), self::checkVersions($check))['state'] === 'ready') {
@@ -1346,7 +1503,7 @@ class UpdateApplier
 
         $expected = $this->expectedChecksum($info);
         $meta = $this->packageMeta($zip);
-        if ($meta !== null && ($meta['version'] ?? null) === (string) ($info['latest_version'] ?? '')
+        if ($this->reusable($zip, $info) && $meta !== null && ($meta['version'] ?? null) === (string) ($info['latest_version'] ?? '')
             && ($expected === null || hash_equals($expected, (string) $meta['sha256']))) {
             return $zip;
         }
@@ -1368,6 +1525,18 @@ class UpdateApplier
         @unlink($zip . '.json');
 
         return null;
+    }
+
+    /**
+     * Whether a file downloaded earlier may stand in for $info's package. With a
+     * checksum that decides later. Without one, a release that was corrected
+     * and uploaded again under the same version looks the same, so only what
+     * this very update downloaded counts.
+     */
+    private function reusable(string $file, array $info): bool
+    {
+        return $this->expectedChecksum($info) !== null
+            || (isset($info['not_before']) && (int) @filemtime($file) >= (int) $info['not_before']);
     }
 
     /** The record of a finished package, while the file is still exactly what was recorded. */
@@ -1693,7 +1862,7 @@ class UpdateApplier
         // while Composer or a build was rewriting it) is refused here, because
         // once in place it can stop the whole site, this updater included.
         if (empty($cursor['checked'])) {
-            $broken = $this->brokenPhpFile($zip, $cursor['changed']);
+            $broken = PackageCheck::brokenPhpFile($zip, $cursor['changed']);
             if ($broken !== null) {
                 $this->saveManifest($destination, $manifest, $seen);
 
@@ -1731,7 +1900,7 @@ class UpdateApplier
             // plain failure end the extraction with the entry named.
             $staged = null;
             try {
-                $error = $this->extractEntry($zip, $i, $destination . '/' . $relative, $stat, $staged);
+                $error = $this->extractEntry($zip, $i, $destination . '/' . $relative, $stat, $staged, $relative);
             } catch (\ErrorException $e) {
                 $error = $e->getMessage();
             }
@@ -1763,6 +1932,18 @@ class UpdateApplier
             );
         }
 
+        // The old files are kept first, so switching itself stays quick; when
+        // one cannot be kept (disk full) nothing has been switched yet.
+        if ($this->rescue !== null) {
+            foreach ($cursor['pending'] as [, $relative]) {
+                if ($error = $this->rescue->keep($relative)) {
+                    $this->saveManifest($destination, $manifest, $seen);
+
+                    return ['ok' => false, 'message' => $error, 'extracted' => 0, 'written' => $cursor['written'], 'unchanged' => $cursor['unchanged']];
+                }
+            }
+        }
+
         // Pass 3: switch every staged file into place in one quick run (renames
         // only — well under a second even for thousands of files), never split
         // across chunks, then drop the replaced scripts from OPcache.
@@ -1770,7 +1951,7 @@ class UpdateApplier
             UpdateProgress::stage('merge', 96, 'Switching ' . count($cursor['pending']) . ' updated files into place…');
             foreach ($cursor['pending'] as $n => [$temp, $relative, $i]) {
                 $target = $destination . '/' . $relative;
-                $error = $this->swapIn($temp, $target);
+                $error = $this->swapIn($temp, $target, $relative);
                 if ($error !== null) {
                     // What switched so far stays (it compares equal on a retry); the rest is retried.
                     $cursor['pending'] = array_slice($cursor['pending'], $n);
@@ -1793,40 +1974,6 @@ class UpdateApplier
     }
 
     /**
-     * The first of these zip entries that is not valid PHP, with the reason, or
-     * null. Only files the app cannot start without are read: other vendor
-     * packages rightly ship files for PHP versions newer than this one.
-     *
-     * @param list<int> $indexes
-     */
-    private function brokenPhpFile(ZipArchive $zip, array $indexes): ?string
-    {
-        if (! Platform::functionEnabled('token_get_all')) {
-            return null;
-        }
-
-        foreach ($indexes as $i) {
-            $name = ltrim(str_replace('\\', '/', (string) $zip->getNameIndex($i)), '/');
-            if (! preg_match('#^(app|bootstrap|config|routes|database|public|vendor/composer|' . preg_quote(rtrim(self::SELF_DIR, '/'), '#') . ')/.+\.php$|^vendor/autoload\.php$#', $name)) {
-                continue;
-            }
-
-            $code = $zip->getFromIndex($i);
-            if ($code === false) {
-                return "{$name} (could not be read)";
-            }
-
-            try {
-                @token_get_all($code, TOKEN_PARSE);
-            } catch (\ParseError $e) {
-                return "{$name} ({$e->getMessage()} on line {$e->getLine()})";
-            }
-        }
-
-        return null;
-    }
-
-    /**
      * Moves a staged temp file over its target. rename() replaces the file in
      * one step on Linux, macOS and Windows (MoveFileEx); when it is refused —
      * a file Windows has open, a sticky folder — the bytes are copied over the
@@ -1834,7 +1981,7 @@ class UpdateApplier
      *
      * @return string|null the error, or null on success
      */
-    private function swapIn(string $temp, string $target): ?string
+    private function swapIn(string $temp, string $target, string $relative = ''): ?string
     {
         if (! is_file($temp)) {
             // Already switched by an earlier attempt of this chunk (killed after the rename).
@@ -1844,6 +1991,7 @@ class UpdateApplier
             return null;
         }
 
+        $this->rescue?->detach($relative);
         $ok = @copy($temp, $target);
         $error = $ok ? null : (error_get_last()['message'] ?? 'permission denied');
         if ($ok) {
@@ -2006,7 +2154,7 @@ class UpdateApplier
      * @param string|null $staged  set to the temp file to switch in, or null when the target was written directly
      * @return string|null the error, or null on success
      */
-    private function extractEntry(ZipArchive $zip, int $index, string $target, array $stat, ?string &$staged = null): ?string
+    private function extractEntry(ZipArchive $zip, int $index, string $target, array $stat, ?string &$staged = null, string $relative = ''): ?string
     {
         $staged = null;
         if (str_ends_with($stat['name'], '/')) {
@@ -2036,6 +2184,10 @@ class UpdateApplier
 
         try {
             if (! is_file($target)) {
+                if ($error = $this->rescue?->keep($relative)) {
+                    return $error;
+                }
+
                 return $this->writeFile($target, $source, $size);
             }
 
@@ -2050,6 +2202,9 @@ class UpdateApplier
             if ($error !== null) {
                 // The folder itself is not writable: overwrite the file in place.
                 @unlink($temp);
+                if ($kept = $this->rescue?->keep($relative, copy: true)) {
+                    return $kept;
+                }
                 if (is_resource($source)) {
                     fclose($source);
                     $source = $zip->getStream($stat['name']);
@@ -2118,8 +2273,15 @@ class UpdateApplier
 
             $target = base_path($relative);
             if (is_file($target) || is_link($target)) {
-                @unlink($target) && $removed[] = $relative;
+                if ($this->rescue?->keep($relative) === null) {
+                    @unlink($target) && $removed[] = $relative;
+                }
             } elseif (is_dir($target)) {
+                foreach ($this->rescue !== null ? \Illuminate\Support\Facades\File::allFiles($target, true) : [] as $file) {
+                    if ($this->rescue->keep($relative . '/' . str_replace('\\', '/', $file->getRelativePathname())) !== null) {
+                        continue 2;
+                    }
+                }
                 \Illuminate\Support\Facades\File::deleteDirectory($target) && $removed[] = $relative;
             }
         }
@@ -2331,11 +2493,11 @@ class UpdateApplier
      *
      * @return array{0: int, 1: string} exit code and output (stderr included)
      */
-    private function runShell(string $way, string $line, ?callable $onOutput): array
+    private function runShell(string $way, string $line, ?callable $onOutput, int $timeout = 600): array
     {
         if ($way === 'proc_open') {
             $process = Process::fromShellCommandline($line, base_path());
-            $process->setTimeout(600);
+            $process->setTimeout($timeout);
             $exitCode = $process->run($onOutput ? fn ($type, $chunk) => $onOutput($chunk) : null);
 
             return [$exitCode, $process->getOutput() . $process->getErrorOutput()];

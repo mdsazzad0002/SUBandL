@@ -473,7 +473,7 @@ class SubscriptionController extends Controller
         $step = $applier->step($run, $budget);
 
         if (! $step['finished']) {
-            return response()->json(['status' => true, 'continue' => true, 'progress' => UpdateProgress::current()]);
+            return response()->json(['status' => true, 'continue' => true, 'progress' => UpdateProgress::current(), 'rescue' => $applier->rescueTicket($run)]);
         }
 
         return $this->updateFinished($step['result'], [], $client);
@@ -489,6 +489,7 @@ class SubscriptionController extends Controller
                 'status' => false,
                 'running' => (bool) ($applied['running'] ?? false),
                 'extracted' => (bool) ($applied['extracted'] ?? false),
+                'restored' => (bool) ($applied['restored'] ?? false),
                 'update_available' => false,
                 'message' => $applied['message'] ?? 'Update failed.',
                 'version' => $fromVersion,

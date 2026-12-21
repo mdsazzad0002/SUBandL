@@ -7,6 +7,7 @@ use RecursiveCallbackFilterIterator;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
 use SplFileInfo;
+use SUBandL\Support\PackageCheck;
 use ZipArchive;
 
 /**
@@ -63,6 +64,9 @@ class PackageBuilder
         // The root .htaccess is each host's own (e.g. rewriting into public/ on
         // shared hosting). public/.htaccess is Laravel's and stays in.
         '.htaccess',
+        // Placed by the updater while an update runs.
+        'subandl-rescue.php',
+        'public/subandl-rescue.php',
         // Packages built before the default moved to installers/.
         'storage/installers',
     ];
@@ -291,6 +295,20 @@ class PackageBuilder
             }
 
             return ['ok' => false, 'message' => "Writing '{$zipPath}' failed: {$error}"];
+        }
+
+        // A file rewritten while it was being zipped (composer, a build) goes in cut off.
+        $check = new ZipArchive();
+        $broken = $check->open($tmp, ZipArchive::RDONLY) === true
+            ? PackageCheck::brokenPhpFile($check, range(0, max(0, $check->numFiles - 1)))
+            : 'the zip cannot be opened';
+        if ($check->filename !== '') {
+            $check->close();
+        }
+        if ($broken !== null) {
+            @unlink($tmp);
+
+            return ['ok' => false, 'message' => "The package has a damaged file and was not kept: {$broken}. Make sure composer and the frontend build are finished, then build it again."];
         }
 
         @unlink($zipPath);

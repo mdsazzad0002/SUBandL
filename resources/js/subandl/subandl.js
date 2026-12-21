@@ -152,6 +152,30 @@ export function createSubandl({ base = '' } = {}) {
         };
     }
 
+    /**
+     * The app itself no longer answers: asks the stand-alone rescue script (it
+     * needs neither Laravel nor vendor/) to put the previous version back.
+     * Returns its answer, or null when it is not there or could not help.
+     */
+    async function rescueSite(rescue) {
+        const controller = typeof AbortController === 'undefined' ? null : new AbortController();
+        const timer = controller && setTimeout(() => controller.abort(), 120000);
+        try {
+            const res = await fetch(rescue.path, {
+                method: 'POST',
+                headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: 'token=' + encodeURIComponent(rescue.token),
+                signal: controller ? controller.signal : undefined,
+            });
+            const data = await res.json();
+            return data && data.ok ? data : null;
+        } catch (e) {
+            return null;
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
     async function latestProgress(run) {
         const r = await request('GET', '/license/update/status');
         return (r.ok && r.data.progress && r.data.progress.run === run && r.data.progress) || null;
@@ -213,10 +237,12 @@ export function createSubandl({ base = '' } = {}) {
                 // carries on from where it stopped.
                 let r;
                 let retries = 0;
+                let rescue = null;
                 for (;;) {
                     // Chunks are short on the server; the long timeout only covers a slow line.
                     r = await request('POST', '/license/update/run', { run, chunked: 1 }, { timeout: 180000 });
                     if (r.data && r.data.progress && r.data.progress.run === run) tick(r.data.progress);
+                    if (r.data && r.data.rescue) rescue = r.data.rescue;
                     if (r.ok && r.data.continue) {
                         retries = 0;
                         if (r.status === 202) await sleep(2000); // the previous chunk is still finishing
@@ -225,6 +251,15 @@ export function createSubandl({ base = '' } = {}) {
                     const definite = r.status === 503 && r.data.retry_at !== undefined;
                     if ((r.status === 0 || r.status >= 500) && !definite && retries < 5) {
                         retries++;
+                        // An answer (not a dropped line), and three times an error: the app is down.
+                        if (rescue && r.status >= 500 && retries >= 3) {
+                            onProgress({ message: 'The new version does not start. Putting the previous version back…', step: step + 1, progress: null });
+                            const undone = await rescueSite(rescue);
+                            if (undone) {
+                                stop();
+                                return { ok: false, restored: true, message: undone.message };
+                            }
+                        }
                         onProgress({ message: `Connection lost, retrying (${retries}/5)…`, step: step + 1, progress: null });
                         await sleep(3000);
                         continue;
