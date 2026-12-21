@@ -557,6 +557,28 @@ class BackupService
     }
 
     /**
+     * A copy of the database on this server only (no upload, no schedule), for
+     * an update about to run migrations that cannot simply be undone.
+     *
+     * @return string|null the error, or null on success
+     */
+    public function copyDatabaseTo(string $path): ?string
+    {
+        $dump = $this->dumpDatabase();
+        if (! $dump['path']) {
+            return $dump['message'] ?? 'the database could not be dumped';
+        }
+        if (! @rename($dump['path'], $path)) {
+            @unlink($dump['path']);
+
+            return 'the database copy could not be moved into place';
+        }
+        @chmod($path, 0600);
+
+        return null;
+    }
+
+    /**
      * @return array{path: ?string, message?: string}
      */
     private function dumpDatabase(): array

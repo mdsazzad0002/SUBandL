@@ -86,8 +86,8 @@ if (!function_exists('subandl_rescue_read')) {
             @unlink(rtrim($state['staging'], '/\\') . '/installed-files.json');
         }
 
-        // Laravel's lists of installed packages, built from the new vendor/; it writes them again by itself.
-        foreach (array('packages.php', 'services.php') as $name) {
+        // What Laravel cached from the new files; it works without, and rebuilds the package lists by itself.
+        foreach (array('packages.php', 'services.php', 'config.php', 'events.php', 'routes-v7.php') as $name) {
             $cache = $root . '/bootstrap/cache/' . $name;
             if (is_file($cache) && is_writable(dirname($cache))) {
                 @unlink($cache);
@@ -139,11 +139,39 @@ if (!function_exists('subandl_rescue_read')) {
         return 'not writable';
     }
 
+    /** Takes the guard's line out of public/index.php again. */
+    function subandl_rescue_unguard($index, $line)
+    {
+        $code = (string) @file_get_contents($index);
+        if ($line === '' || strpos($code, $line) === false) {
+            return;
+        }
+        $code = str_replace($line, '', $code);
+        $temp = $index . '.' . md5(uniqid('', true)) . '.tmp';
+        if (@file_put_contents($temp, $code) === strlen($code)) {
+            @chmod($temp, fileperms($index) & 0777);
+            if (@rename($temp, $index)) {
+                if (function_exists('opcache_invalidate')) {
+                    @opcache_invalidate($index, true);
+                }
+
+                return;
+            }
+        }
+        @unlink($temp); // the line stays; without guard.php it does nothing
+    }
+
     /** Removes the kept copies and this script's own two files. */
     function subandl_rescue_clear($dir)
     {
         $state = subandl_rescue_read($dir);
         @unlink($dir . '/rescue.json'); // first: without it nothing can be undone any more
+        if ($state !== null && isset($state['index'], $state['guard'])) {
+            subandl_rescue_unguard($state['index'], $state['guard']);
+        }
+        @unlink($dir . '/guard.php');
+        @unlink($dir . '/library.php');
+        @unlink($dir . '/settled');
         foreach (@scandir($dir . '/files') ?: array() as $name) {
             if ($name !== '.' && $name !== '..') {
                 @unlink($dir . '/files/' . $name);
@@ -178,6 +206,10 @@ if (!function_exists('subandl_rescue_read')) {
         $result = subandl_rescue_restore($dir);
         if ($result['ok']) {
             @unlink($staging . '/job.json');
+            // The update window asks for this run's outcome: a failure, not a run to start again.
+            @file_put_contents($staging . '/last-run.json', json_encode(array('run' => $state['run'], 'at' => time(), 'result' => array(
+                'ok' => false, 'extracted' => false, 'restored' => true, 'message' => $result['message'], 'from_version' => $state['from'],
+            ))));
             @file_put_contents($dir . '/restored.json', json_encode($result + array('at' => time())));
             subandl_rescue_clear($dir);
         }

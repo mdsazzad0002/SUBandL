@@ -75,6 +75,7 @@ class UpdateApplier
     {
         $state ??= LicenseState::current();
         try {
+            $this->undoAbandoned();
             $this->recordRescue();
             $state->refresh();
         } catch (\Throwable $e) {
@@ -208,6 +209,33 @@ class UpdateApplier
 
         // A path, not a full URL: behind a proxy the app may not know it is on https.
         return ['path' => rtrim(request()->getBasePath(), '/') . '/' . Rescue::SCRIPT, 'token' => $job['rescue_token']];
+    }
+
+    /**
+     * An update nobody drives any more (the tab was closed, the server
+     * restarted) with its files in and its database not: the site would stay on
+     * new code and old tables. Put the previous version back.
+     */
+    private function undoAbandoned(): void
+    {
+        if (! is_file(Rescue::dir() . '/rescue.json') || $this->rescue()->state() !== 'open') {
+            return;
+        }
+        $job = $this->loadJob();
+        if ($job !== null && (int) ($job['touched_at'] ?? 0) >= time() - self::JOB_IDLE_SECONDS) {
+            return;
+        }
+        if ($job === null && (int) @filemtime(Rescue::dir() . '/rescue.json') >= time() - self::JOB_IDLE_SECONDS) {
+            return;
+        }
+        if (! $this->updateLockFree()) {
+            return; // one long step (a big migration) is still at work
+        }
+        if ($job !== null) {
+            $this->discardStaged($job);
+        }
+
+        \subandl_rescue_run(Rescue::dir(), false); // takes the update lock itself; leaves its report for recordRescue()
     }
 
     /** Records an update that the rescue script undid while the app could not run. */
@@ -443,6 +471,7 @@ class UpdateApplier
                     }
 
                     $job['removed'] = $this->applyRemoveManifest();
+                    $this->rescue?->settled();
 
                     // The database is untouched so far: if the new version does not
                     // even start, finish() puts the old files back.
@@ -488,8 +517,10 @@ class UpdateApplier
                         (array) config('subandl.update.after_update_commands', []),
                     ), fn ($c) => is_string($c) && trim($c) !== ''));
 
-                    if (! empty($job['rescue']) && config('subandl.update.run_migrations', true) && $this->pendingMigrationCount() !== 0) {
-                        $this->rescue()->databaseChanges();
+                    if ($error = $this->prepareDatabaseChange($job)) {
+                        UpdateProgress::fail('migrate', $error);
+
+                        return ['ok' => false, 'extracted' => true, 'message' => $error, 'backup_path' => $job['backup_id'] ?? null];
                     }
 
                     $migration = $this->runMigrations(count($job['commands']) > 0);
@@ -500,7 +531,8 @@ class UpdateApplier
                         return [
                             'ok' => false,
                             'extracted' => true,
-                            'message' => 'Update files applied but migrations failed: ' . $migration['message'],
+                            'message' => 'Update files applied but migrations failed: ' . rtrim((string) $migration['message'], '. ') . '.'
+                                . (is_file(Rescue::databaseCopy()) ? ' A copy of the database from before is in ' . Rescue::databaseCopy() . '.' : ''),
                             'backup_path' => $job['backup_id'] ?? null,
                             'migration_output' => $job['migration_output'],
                         ];
@@ -538,6 +570,16 @@ class UpdateApplier
                         }
                         $job['command_index']++;
                         $ranOne = true;
+                    }
+
+                    if (($job['started_before'] ?? null) === true) {
+                        [$starts, $output] = $this->appStarts();
+                        if ($starts === false) {
+                            $message = 'The new version does not start: ' . self::failureReason($output);
+                            UpdateProgress::fail('migrate', $message);
+
+                            return ['ok' => false, 'extracted' => true, 'message' => $message, 'backup_path' => $job['backup_id'] ?? null];
+                        }
                     }
 
                     $info = $job['info'];
@@ -578,6 +620,7 @@ class UpdateApplier
         if (! empty($job['rescue'])) {
             if ($ok) {
                 $this->rescue()->finish();
+                @unlink(Rescue::databaseCopy());
             } elseif ($undone = $this->rescue()->undo()) {
                 $result['message'] = rtrim($result['message'] ?? 'Update failed', '. ') . '. ' . ($undone['ok']
                     ? 'The previous version was put back, so the site keeps running.'
@@ -674,8 +717,8 @@ class UpdateApplier
             return null;
         }
 
-        // Laravel's lists of installed packages were built from the old vendor/.
-        foreach (['packages.php', 'services.php'] as $name) {
+        // Laravel cached these from the old files.
+        foreach (['packages.php', 'services.php', 'config.php', 'events.php', 'routes-v7.php'] as $name) {
             $cache = base_path('bootstrap/cache/' . $name);
             if (is_file($cache) && is_writable(dirname($cache))) {
                 @unlink($cache);
@@ -1858,6 +1901,12 @@ class UpdateApplier
             $cursor['compare_done'] = true;
         }
 
+        if (empty($cursor['checked']) && ($problem = $this->cannotRunHere($zip, (int) $cursor['changed_bytes'], $destination))) {
+            $this->saveManifest($destination, $manifest, $seen);
+
+            return ['ok' => false, 'message' => $problem . ' Nothing was changed.', 'extracted' => 0, 'written' => 0, 'unchanged' => $cursor['unchanged']];
+        }
+
         // Nothing has been written yet: a package with a cut-off PHP file (zipped
         // while Composer or a build was rewriting it) is refused here, because
         // once in place it can stop the whole site, this updater included.
@@ -1944,6 +1993,8 @@ class UpdateApplier
             }
         }
 
+        $this->rescue?->guard();
+
         // Pass 3: switch every staged file into place in one quick run (renames
         // only — well under a second even for thousands of files), never split
         // across chunks, then drop the replaced scripts from OPcache.
@@ -1966,11 +2017,42 @@ class UpdateApplier
                 self::forgetCompiled($target);
             }
             $cursor['pending'] = [];
+            $this->rescue?->guard(); // the release may have brought its own index.php
         }
 
         $this->saveManifest($destination, $manifest, $seen);
 
         return ['ok' => true, 'extracted' => $cursor['written'] + $cursor['unchanged'], 'written' => $cursor['written'], 'unchanged' => $cursor['unchanged']];
+    }
+
+    /** Why the release cannot work on this server (PHP version, extensions, disk space), or null. */
+    private function cannotRunHere(ZipArchive $zip, int $bytes, string $destination): ?string
+    {
+        $platform = $zip->getFromName('vendor/composer/platform_check.php');
+        if (is_string($platform) && preg_match('/PHP_VERSION_ID\s*>=\s*(\d+)/', $platform, $m) && PHP_VERSION_ID < (int) $m[1]) {
+            $needs = intdiv((int) $m[1], 10000) . '.' . intdiv((int) $m[1] % 10000, 100);
+
+            return "This version needs PHP {$needs} or newer; the site runs on PHP " . PHP_VERSION . '. Change the PHP version of the site first.';
+        }
+
+        $composer = json_decode((string) $zip->getFromName('composer.json'), true);
+        $missing = [];
+        foreach (array_keys((array) ($composer['require'] ?? [])) as $name) {
+            if (str_starts_with((string) $name, 'ext-') && ! extension_loaded(substr($name, 4)) && ! ($name === 'ext-zend-opcache' && extension_loaded('Zend OPcache'))) {
+                $missing[] = substr($name, 4);
+            }
+        }
+        if ($missing) {
+            return 'This version needs PHP extensions that are not enabled here: ' . implode(', ', $missing) . '.';
+        }
+
+        // The new files stand next to the old ones until the update is over.
+        $free = Platform::functionEnabled('disk_free_space') ? @disk_free_space($destination) : false;
+        if ($free !== false && $free < $bytes + 50 * 1048576) {
+            return 'Not enough disk space: the update needs ' . self::bytes($bytes + 50 * 1048576) . ', ' . self::bytes((int) $free) . ' is free.';
+        }
+
+        return null;
     }
 
     /**
@@ -2313,7 +2395,21 @@ class UpdateApplier
         // Unchanged: leave the file (and its mtime) alone — `php artisan serve`
         // restarts on every .env modification.
         if ($updated !== $content) {
-            file_put_contents($envPath, $updated);
+            // Through a temp file: a .env cut off half way (disk full, a killed
+            // process) would take the database password with it.
+            $temp = $envPath . '.subandl.tmp';
+            if (@file_put_contents($temp, $updated) === strlen($updated)) {
+                @chmod($temp, fileperms($envPath) & 0777);
+                if (! is_link($envPath) && @rename($temp, $envPath)) {
+                    return;
+                }
+                @unlink($temp);
+                file_put_contents($envPath, $updated); // the folder is not writable; there was room for it
+            } elseif (! is_file($temp)) {
+                file_put_contents($envPath, $updated);
+            } else {
+                @unlink($temp); // disk full: the old version number does less harm
+            }
         }
     }
 
@@ -2371,15 +2467,61 @@ class UpdateApplier
         ];
     }
 
-    /** Migration files on disk not yet in the migrations table; null when unknown. */
+    /**
+     * Migrations that only add leave the old code working, so the update can
+     * still be undone while and after they run. Before any other kind the
+     * database is copied (on this server), and from there on the old files are
+     * not put back by themselves.
+     *
+     * @return string|null why the migrations must not start
+     */
+    private function prepareDatabaseChange(array &$job): ?string
+    {
+        if (empty($job['rescue']) || ! config('subandl.update.run_migrations', true)) {
+            return null;
+        }
+
+        $pending = $this->pendingMigrations();
+        if ($pending !== null && MigrationRisk::onlyAdds($pending)) {
+            return null;
+        }
+
+        // A copy from an earlier try today is the better one: this database may be half changed.
+        $copy = Rescue::databaseCopy();
+        if (config('subandl.update.database_copy', true) && (! is_file($copy) || filemtime($copy) < time() - 86400)) {
+            // Counted before it starts: a host that ends long requests would end each try the same way.
+            $job['copy_tries'] = ($job['copy_tries'] ?? 0) + 1;
+            if ($job['copy_tries'] > 3) {
+                return 'The database could not be copied before changing it: the server stopped each try (time limit).';
+            }
+            $job['touched_at'] = time();
+            $this->saveJob($job);
+            UpdateProgress::stage('migrate', 0, 'Copying the database before it changes…');
+            if ($error = $this->backupService->copyDatabaseTo($copy)) {
+                return 'The database could not be copied before changing it: ' . $error;
+            }
+        }
+        $this->rescue()->databaseChanges();
+
+        return null;
+    }
+
     private function pendingMigrationCount(): ?int
+    {
+        $pending = $this->pendingMigrations();
+
+        return $pending === null ? null : count($pending);
+    }
+
+    /** @return array<string, string>|null migration files on disk not yet in the migrations table; null when unknown */
+    private function pendingMigrations(): ?array
     {
         try {
             $migrator = app('migrator');
             $files = $migrator->getMigrationFiles(array_merge([database_path('migrations')], $migrator->paths()));
             $ran = $migrator->repositoryExists() ? $migrator->getRepository()->getRan() : [];
 
-            return count(array_diff(array_keys($files), $ran));
+            return array_diff_key($files, array_flip($ran));
         } catch (\Throwable $e) {
             return null;
         }
@@ -2478,6 +2620,11 @@ class UpdateApplier
             }
 
             $notes .= $output . "\n[exit code {$exitCode}]\n";
+            // The process worked; a migration itself failed. Running it again
+            // would only trip over what its first half left, and hide the reason.
+            if (preg_match('/\d{4}_\d{2}_\d{2}_\d{6}_\w+.*\bFAIL\b/', $output)) {
+                return [false, $notes];
+            }
             break;
         }
 
@@ -2612,7 +2759,7 @@ class UpdateApplier
         // line and the message on the next one.
         if ($reason === null) {
             foreach ($lines as $i => $line) {
-                if (preg_match('/^[A-Z][\w\\\\]+(Exception|Error)$/', $line) && isset($lines[$i + 1])) {
+                if (preg_match('/^([A-Z][\w\\\\]*)?(Exception|Error)$/', $line) && isset($lines[$i + 1])) {
                     $reason = $line . ': ' . $lines[$i + 1];
                     break;
                 }

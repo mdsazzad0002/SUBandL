@@ -60,12 +60,15 @@ class Rescue
         }
 
         if ($state === null || $state['run'] !== $run) {
+            // Copies of source files and maybe of the database: never to be served.
+            @file_put_contents($dir . '/.htaccess', "<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nDeny from all\n</IfModule>\n");
             $scripts = $this->placeScripts($dir);
+            @copy(__DIR__ . '/../../resources/rescue/subandl-rescue.php', $dir . '/library.php');
             $state = [
                 'format' => 1, 'state' => 'open', 'run' => $run, 'token_hash' => hash('sha256', $token),
                 'root' => $this->root, 'staging' => $staging, 'from' => $state['from'] ?? $from, 'to' => $to,
                 'scripts' => $scripts, 'created_at' => time(),
-            ];
+            ] + array_intersect_key($state ?? [], ['index' => 1, 'guard' => 1]);
             if (! $this->write($state)) {
                 return false;
             }
@@ -134,6 +137,53 @@ class Rescue
         return null;
     }
 
+    /**
+     * Makes public/index.php include the guard, which undoes the update as soon
+     * as any request finds that the app no longer starts. Called again after
+     * the release's own index.php went in.
+     */
+    public function guard(): void
+    {
+        $dir = self::dir();
+        $index = public_path('index.php');
+        $state = \subandl_rescue_read($dir);
+        $code = (string) @file_get_contents($index);
+        if (! $this->active || $state === null || ! str_starts_with($index, $this->root)
+            || preg_match('/declare\s*\(|^\s*namespace\s/mi', $code) || ! preg_match('/^<\?php\s/', $code)) {
+            return;
+        }
+
+        $line = ' @include ' . var_export($dir . '/guard.php', true) . ';';
+        if (str_contains($code, $line)) {
+            return;
+        }
+        $rel = ltrim(str_replace('\\', '/', substr($index, strlen($this->root))), '/');
+        if (! @copy(__DIR__ . '/../../resources/rescue/guard.php', $dir . '/guard.php') && ! is_file($dir . '/guard.php')) {
+            return;
+        }
+        if ($this->keep($rel) !== null || ! $this->write(['index' => $index, 'guard' => $line] + $state)) {
+            return;
+        }
+
+        $code = '<?php' . $line . substr($code, 5);
+        $temp = $index . '.subandl.tmp';
+        if (@file_put_contents($temp, $code) === strlen($code)) {
+            @chmod($temp, fileperms($index) & 0777);
+            if (@rename($temp, $index)) {
+                Platform::functionEnabled('opcache_invalidate') && @opcache_invalidate($index, true);
+
+                return;
+            }
+        }
+        @unlink($temp);
+    }
+
+    /** All files are in place; requests from here on show whether the new version works. */
+    public function settled(): void
+    {
+        $this->active && @touch(self::dir() . '/settled');
+    }
+
     /** Turns $rel's hard-linked copy into a real one, before the file is written in place. */
     public function detach(string $rel): void
     {
@@ -176,6 +226,12 @@ class Rescue
         }
 
         return $result;
+    }
+
+    /** The copy of the database made before risky migrations, kept until an update succeeds. */
+    public static function databaseCopy(): string
+    {
+        return self::dir() . '/database-before-update.sql';
     }
 
     public function finish(): void

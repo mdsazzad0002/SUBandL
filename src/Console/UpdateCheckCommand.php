@@ -7,6 +7,7 @@ use Illuminate\Support\Facades\Log;
 use SUBandL\License\ServerHealth;
 use SUBandL\Models\ActivityLog;
 use SUBandL\Models\LicenseState;
+use SUBandL\Models\UpdateHistory;
 use SUBandL\SUBandL;
 use SUBandL\Support\UpdateNotice;
 
@@ -79,6 +80,15 @@ class UpdateCheckCommand extends Command
             } else {
                 $this->info('No update available.');
             }
+
+            return self::SUCCESS;
+        }
+
+        // Unattended, a release that just failed here would fail again every
+        // few hours; it is tried once a day, or when someone clicks Update.
+        if (UpdateHistory::query()->where('ok', false)->where('to_version', $check['latest_version'] ?? '')
+            ->where('created_at', '>', now()->subDay())->exists()) {
+            $this->warn('Skipping v' . ($check['latest_version'] ?? '?') . ': it could not be installed in the last 24 hours.');
 
             return self::SUCCESS;
         }

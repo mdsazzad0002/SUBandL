@@ -358,10 +358,18 @@ return [
         'prefetch' => (bool) env('SUBANDL_UPDATE_PREFETCH', false),
 
         // Keep the files an update replaces until the new version has started.
-        // If it does not start, they are put back before the database changes:
-        // by the updater, by the update window through public/subandl-rescue.php,
-        // or by `php subandl-rescue.php` in the project folder.
+        // If it does not start, or nobody carries the update on, they are put
+        // back by themselves: by the updater, by the first request that fails
+        // (a line in public/index.php while the update runs), by the update
+        // window through public/subandl-rescue.php, or by
+        // `php subandl-rescue.php` in the project folder.
         'rescue' => (bool) env('SUBANDL_UPDATE_RESCUE', true),
+
+        // Migrations that do more than add tables and optional columns cannot
+        // be undone by putting files back. Before those the database is copied
+        // to storage/app/update-rescue/database-before-update.sql, kept until
+        // an update succeeds. No copy, no update; false skips it.
+        'database_copy' => (bool) env('SUBANDL_UPDATE_DATABASE_COPY', true),
 
         // A backup already running when an update starts (scheduler, the
         // "Backup now" button) is waited for this long instead of rejecting
