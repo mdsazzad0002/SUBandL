@@ -1024,7 +1024,8 @@ class UpdateApplier
             $zip->close();
         }
 
-        if ($result !== null && $result['ok']) {
+        // A damaged package goes too, or a retry would reuse it instead of fetching the rebuilt one.
+        if ($result !== null && ($result['ok'] || ! empty($result['broken_package']))) {
             @unlink($zipPath);
             @unlink($zipPath . '.json');
         }
@@ -1688,6 +1689,19 @@ class UpdateApplier
             $cursor['compare_done'] = true;
         }
 
+        // Nothing has been written yet: a package with a cut-off PHP file (zipped
+        // while Composer or a build was rewriting it) is refused here, because
+        // once in place it can stop the whole site, this updater included.
+        if (empty($cursor['checked'])) {
+            $broken = $this->brokenPhpFile($zip, $cursor['changed']);
+            if ($broken !== null) {
+                $this->saveManifest($destination, $manifest, $seen);
+
+                return ['ok' => false, 'broken_package' => true, 'message' => "the release package has a damaged file, so nothing was changed: {$broken}. The release has to be built and uploaded again.", 'extracted' => 0, 'written' => 0, 'unchanged' => $cursor['unchanged']];
+            }
+            $cursor['checked'] = true;
+        }
+
         // Pass 2: stage only the changed entries. A file that already exists gets
         // its new content in a temp file next to it — the running app keeps
         // reading the old one — and all of them are switched in Pass 3 at once.
@@ -1776,6 +1790,40 @@ class UpdateApplier
         $this->saveManifest($destination, $manifest, $seen);
 
         return ['ok' => true, 'extracted' => $cursor['written'] + $cursor['unchanged'], 'written' => $cursor['written'], 'unchanged' => $cursor['unchanged']];
+    }
+
+    /**
+     * The first of these zip entries that is not valid PHP, with the reason, or
+     * null. Only files the app cannot start without are read: other vendor
+     * packages rightly ship files for PHP versions newer than this one.
+     *
+     * @param list<int> $indexes
+     */
+    private function brokenPhpFile(ZipArchive $zip, array $indexes): ?string
+    {
+        if (! Platform::functionEnabled('token_get_all')) {
+            return null;
+        }
+
+        foreach ($indexes as $i) {
+            $name = ltrim(str_replace('\\', '/', (string) $zip->getNameIndex($i)), '/');
+            if (! preg_match('#^(app|bootstrap|config|routes|database|public|vendor/composer|' . preg_quote(rtrim(self::SELF_DIR, '/'), '#') . ')/.+\.php$|^vendor/autoload\.php$#', $name)) {
+                continue;
+            }
+
+            $code = $zip->getFromIndex($i);
+            if ($code === false) {
+                return "{$name} (could not be read)";
+            }
+
+            try {
+                @token_get_all($code, TOKEN_PARSE);
+            } catch (\ParseError $e) {
+                return "{$name} ({$e->getMessage()} on line {$e->getLine()})";
+            }
+        }
+
+        return null;
     }
 
     /**
