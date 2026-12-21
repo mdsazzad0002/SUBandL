@@ -9,10 +9,12 @@ use SUBandL\Models\ActivityLog;
 use SUBandL\Models\LicenseState;
 use SUBandL\Models\UpdateHistory;
 use SUBandL\Support\BackgroundArtisan;
-use SUBandL\Support\CliPhpBinary;
 use SUBandL\Support\HttpClient;
+use SUBandL\Support\CliPhpBinary;
 use SUBandL\Support\Platform;
 use SUBandL\Support\UpdateNotice;
+use Symfony\Component\Console\Output\BufferedOutput;
+use Symfony\Component\Process\Exception\ProcessTimedOutException;
 use Symfony\Component\Process\Process;
 use ZipArchive;
 
@@ -2109,7 +2111,7 @@ class UpdateApplier
      * Runs in a fresh process so migrations from the files just extracted — and any
      * changed service providers — are what actually executes, not this process's
      * already-loaded classes. The pending migrations are counted first, so the
-     * percentage follows each migration as the subprocess reports it DONE.
+     * percentage follows each migration as the command reports it DONE.
      *
      * @param bool $commandsFollow post-update commands still run within this stage (its last 15%)
      */
@@ -2188,11 +2190,10 @@ class UpdateApplier
 
     /**
      * Runs artisan commands (e.g. post-update commands supplied by the update server)
-     * as `php artisan <command>` subprocesses. Anything matching blocked_commands is
-     * refused before it runs.
+     * (see runArtisan). Anything matching blocked_commands is refused before it runs.
      *
      * @param callable(int $done, int $total, string $command): void|null $onCommand  called before each command
-     * @param callable(string $chunk): void|null $onOutput  receives the subprocess output as it arrives
+     * @param callable(string $chunk): void|null $onOutput  receives the command output as it arrives
      */
     private function runArtisanCommands(array $commands, ?callable $onCommand = null, ?callable $onOutput = null): array
     {
@@ -2224,84 +2225,144 @@ class UpdateApplier
     }
 
     /**
+     * Runs an artisan command in whichever way this host allows:
+     *
+     *  1. a `php artisan` subprocess, through the first of proc_open, popen and
+     *     exec that is enabled (shared hosts often disable some or all of them);
+     *  2. when there is none, or the subprocess failed for any reason (php binary
+     *     missing or of another version, the command itself failing), inside
+     *     this PHP process.
+     *
+     * Repeating is safe: `migrate` skips the migrations that already ran. A
+     * subprocess that did run and failed is not tried through the other
+     * functions, which would only start the same binary again.
+     *
      * @return array{0: bool, 1: string}
      */
     private function runArtisan(string $command, ?callable $onOutput = null): array
     {
-        $binary = CliPhpBinary::resolve();
-        $process = null;
+        $notes = '';
 
-        // Shared hosts (cPanel, Plesk, CyberPanel) commonly disable proc_open,
-        // and Symfony's Process throws from its constructor when it is missing.
-        // Checking first keeps that out of the update's failure path.
-        if (! Platform::functionEnabled('proc_open')) {
-            return $this->runArtisanInProcess(
-                $command,
-                "[proc_open is disabled on this server; ran in-process]\n",
-                $onOutput
-            );
-        }
-
-        try {
-            $process = Process::fromShellCommandline(
-                escapeshellarg($binary) . ' ' . escapeshellarg(base_path('artisan')) . ' ' . $command,
-                base_path()
-            );
-            $process->setTimeout(600);
-            $process->run($onOutput ? fn ($type, $chunk) => $onOutput($chunk) : null);
-            $output = $process->getOutput() . $process->getErrorOutput();
-
-            // 126/127: the php binary is missing or not executable on this host
-            // (common under LiteSpeed/CyberPanel); Windows says so in words
-            // with exit 1/9009; or it is a different PHP version that
-            // Composer's platform check rejects — run in-process instead of
-            // failing the update over a path lookup.
-            $wrongBinary = in_array($process->getExitCode(), [126, 127, 9009], true)
-                || str_contains($output, 'Your Composer dependencies require a PHP version')
-                || preg_match('/is not recognized as an internal or external command|The system cannot find the (path|file) specified/i', $output);
-
-            if (! $wrongBinary) {
-                return [
-                    $process->isSuccessful(),
-                    $process->isSuccessful() ? $output : $output . "\n[exit code {$process->getExitCode()}]",
-                ];
+        foreach (['proc_open', 'popen', 'exec'] as $way) {
+            if (! Platform::functionEnabled($way) || ($way === 'popen' && ! Platform::functionEnabled('pclose'))) {
+                $notes .= "[{$way} is disabled on this server]\n";
+                continue;
             }
 
-            $prefix = "[{$binary} unusable (exit {$process->getExitCode()}): " . trim($output) . "; ran in-process]\n";
-        } catch (\Symfony\Component\Process\Exception\ExceptionInterface $e) {
-            // A real timeout is a failure; anything else about the subprocess
-            // (proc_open unavailable, bad command line) falls back to
-            // in-process so the update still goes through.
-            if ($e instanceof \Symfony\Component\Process\Exception\ProcessTimedOutException) {
-                return [false, $process->getOutput() . $process->getErrorOutput() . "\nTimed out."];
+            try {
+                $line = escapeshellarg(CliPhpBinary::resolve()) . ' ' . escapeshellarg(base_path('artisan')) . ' ' . $command;
+                [$exitCode, $output] = $this->runShell($way, $line, $onOutput);
+            } catch (ProcessTimedOutException $e) {
+                // Not repeated: the database may still be busy with the statement
+                // the killed process sent, and a second run would collide with it.
+                $process = $e->getProcess();
+
+                return [false, $notes . $process->getOutput() . $process->getErrorOutput() . "\nTimed out."];
+            } catch (\Throwable $e) {
+                $notes .= "[{$way} unusable: {$e->getMessage()}]\n";
+                continue;
             }
 
-            $prefix = "[subprocess unavailable: {$e->getMessage()}; ran in-process]\n";
+            if ($exitCode === 0) {
+                return [true, $notes . $output];
+            }
+
+            $notes .= $output . "\n[exit code {$exitCode}]\n";
+            break;
         }
 
-        return $this->runArtisanInProcess($command, $prefix, $onOutput);
+        [$ok, $output] = $this->runArtisanInProcess($command, $onOutput);
+
+        // The subprocess output comes first: when both fail, its error is the
+        // real reason (the second may only trip over what the first left).
+        return [$ok, $notes . "[ran in-process]\n" . $output];
     }
 
     /**
-     * Runs the command inside this request, for hosts that cannot spawn a
-     * PHP subprocess at all.
+     * Runs a command line through one of PHP's process functions.
      *
+     * @return array{0: int, 1: string} exit code and output (stderr included)
+     */
+    private function runShell(string $way, string $line, ?callable $onOutput): array
+    {
+        if ($way === 'proc_open') {
+            $process = Process::fromShellCommandline($line, base_path());
+            $process->setTimeout(600);
+            $exitCode = $process->run($onOutput ? fn ($type, $chunk) => $onOutput($chunk) : null);
+
+            return [$exitCode, $process->getOutput() . $process->getErrorOutput()];
+        }
+
+        // popen and exec have no timeout of their own.
+        Platform::allowLongRunning();
+
+        if ($way === 'popen') {
+            $handle = @popen($line . ' 2>&1', 'r');
+            if ($handle === false) {
+                throw new \RuntimeException('could not start the process');
+            }
+            $output = '';
+            while (($chunk = fgets($handle)) !== false) {
+                $output .= $chunk;
+                if ($onOutput) {
+                    $onOutput($chunk);
+                }
+            }
+
+            return [pclose($handle), $output];
+        }
+
+        $lines = [];
+        $exitCode = 1;
+        if (@exec($line . ' 2>&1', $lines, $exitCode) === false) {
+            throw new \RuntimeException('could not start the process');
+        }
+        $output = implode("\n", $lines) . "\n";
+        if ($onOutput) {
+            $onOutput($output);
+        }
+
+        return [$exitCode, $output];
+    }
+
+    /**
      * @return array{0: bool, 1: string}
      */
-    private function runArtisanInProcess(string $command, string $prefix, ?callable $onOutput = null): array
+    private function runArtisanInProcess(string $command, ?callable $onOutput = null): array
     {
         Platform::allowLongRunning();
 
-        try {
-            $ok = Artisan::call($command) === 0;
-            $commandOutput = Artisan::output();
-            if ($onOutput) {
-                $onOutput($commandOutput . "\n");
+        // Keeps the whole output and passes each piece on as it is written, so
+        // the progress bar moves per migration rather than once at the end.
+        $output = new class($onOutput) extends BufferedOutput {
+            private string $all = '';
+
+            public function __construct(private $listener)
+            {
+                parent::__construct();
             }
 
-            return [$ok, $prefix . $commandOutput];
+            protected function doWrite(string $message, bool $newline): void
+            {
+                $chunk = $message . ($newline ? PHP_EOL : '');
+                $this->all .= $chunk;
+                if ($this->listener) {
+                    ($this->listener)($chunk);
+                }
+            }
+
+            public function all(): string
+            {
+                return $this->all;
+            }
+        };
+
+        try {
+            $exitCode = Artisan::call($command, [], $output);
+
+            return [$exitCode === 0, $output->all() . ($exitCode === 0 ? '' : "\n[exit code {$exitCode}]")];
         } catch (\Throwable $e) {
-            return [false, $prefix . get_class($e) . ': ' . $e->getMessage()];
+            return [false, $output->all() . "\n" . get_class($e) . ': ' . $e->getMessage()];
         }
     }
 
@@ -2317,7 +2378,7 @@ class UpdateApplier
 
         // The runner's own "[exit code N]" / "[... ran in-process]" notes are
         // only the reason when the command printed nothing else.
-        $isNote = fn ($line) => (bool) preg_match('/^\[(exit code \d+|.*ran in-process)\]$/', $line);
+        $isNote = fn ($line) => (bool) preg_match('/^\[(exit code \d+|.*ran in-process|\w+ (is disabled on this server|unusable: .*))\]$/', $line);
         $notes = array_values(array_filter($all, $isNote));
         $lines = array_values(array_filter($all, fn ($line) => ! $isNote($line)));
 
