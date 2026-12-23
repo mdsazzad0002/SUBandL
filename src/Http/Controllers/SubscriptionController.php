@@ -113,6 +113,15 @@ class SubscriptionController extends Controller
 
         $key = trim($request->input('license'));
         $state = LicenseState::current();
+
+        // A suspended license is settled with the provider, then refreshed --
+        // the key cannot be changed while it lasts (see LicenseState::isSuspended()).
+        if ($state->isSuspended()) {
+            return response()->json([
+                'status' => false,
+                'message' => 'The license is suspended, so the key cannot be changed. Clear the due or contact your provider, then press Refresh.',
+            ], 423);
+        }
         $keyChanged = $state->license_key !== $key;
 
         if ($keyChanged) {
@@ -621,6 +630,7 @@ class SubscriptionController extends Controller
         return [
             'status' => $state->effectiveStatus(),
             'license_key' => $state->license_key,
+            'key_locked' => $state->isSuspended(),
             // Exactly what every check sends as the binding. /license/status is
             // public, so only users with license access get it.
             ...(Access::allows('license') ? $this->identity() : []),
@@ -711,6 +721,7 @@ class SubscriptionController extends Controller
             'canUpdate' => $canUpdate,
             'canBackup' => $canBackup,
             'licenseKey' => $state->license_key,
+            'keyLocked' => $state->isSuspended(),
             'backupEnabled' => (bool) $state->backup_enabled,
             'backupIntervalHours' => BackupService::intervalHours(),
             // Blade only: let the global widget render the page as its panel.

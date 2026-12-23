@@ -112,6 +112,22 @@ class LicenseState extends Model
         return $this->status === 'active' && $this->code_integrity_ok && ! $this->isTampered();
     }
 
+    /**
+     * Suspended by the provider rather than broken here: blocked, expired past
+     * grace, or unusable while money is owed. The key itself is right, so the
+     * user may only Refresh (after paying) -- not swap in another key. A wrong
+     * or never-verified key (invalid / unverified) stays editable, or a typo
+     * at setup could never be fixed.
+     */
+    public function isSuspended(): bool
+    {
+        if ($this->isUsable() || $this->isTampered()) {
+            return false;
+        }
+
+        return in_array($this->status, ['blocked', 'expired'], true) || $this->totalDue() > 0;
+    }
+
     /** A copy of a live install opened locally, or on another device (see IdentityWatch). */
     public function isTampered(): bool
     {

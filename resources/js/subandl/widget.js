@@ -428,11 +428,17 @@ function renderLicense() {
         </section>
         <section class="sbw-card">
             <h3>License key</h3>
+            ${status.key_locked ? `
+            <div class="sbw-row">
+                <span class="sbw-code">${esc(fmt(status.license_key))}</span>
+                <button class="sbw-btn" type="button" data-sbw="refresh-license" ${busy ? 'disabled' : ''}>Refresh</button>
+            </div>
+            <p class="sbw-muted">The license is suspended, so the key cannot be changed. Clear the due or contact your provider, then press Refresh.</p>` : `
             <form class="sbw-row" data-sbw-form="license">
                 <input class="sbw-input" type="text" name="license" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX" value="${esc(licenseDraft ?? '')}" aria-label="License key">
                 <button class="sbw-btn" type="submit" ${busy ? 'disabled' : ''}>${busy === 'license' ? 'Verifying…' : 'Save &amp; verify'}</button>
                 <button class="sbw-btn sbw-ghost" type="button" data-sbw="refresh-license" ${busy ? 'disabled' : ''}>Refresh</button>
-            </form>
+            </form>`}
             ${status.device_id ? `
             <div class="sbw-box">
                 <p class="sbw-kv"><span>Running on</span><span class="sbw-badge sbw-${status.environment === 'live' ? 'ok' : 'info'}">${status.environment === 'live' ? 'Live domain' : 'Local (localhost / IP)'}</span></p>

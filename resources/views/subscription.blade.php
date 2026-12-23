@@ -33,11 +33,19 @@
 
         <section class="sb-card">
             <h2>License key</h2>
-            <form id="sb-license-form" class="sb-row">
-                <input class="sb-input" type="text" name="license" autocomplete="off" placeholder="XXXX-XXXX-XXXX-XXXX" value="{{ $licenseKey }}">
-                <button class="sb-btn" type="submit">Save &amp; verify</button>
-                <button class="sb-btn sb-ghost" type="button" id="sb-refresh">Refresh</button>
-            </form>
+            @if ($keyLocked ?? false)
+                <div class="sb-row">
+                    <code>{{ $licenseKey }}</code>
+                    <button class="sb-btn" type="button" id="sb-refresh">Refresh</button>
+                </div>
+                <p class="sb-muted">The license is suspended, so the key cannot be changed. Clear the due or contact your provider, then press Refresh.</p>
+            @else
+                <form id="sb-license-form" class="sb-row">
+                    <input class="sb-input" type="text" name="license" autocomplete="off" placeholder="XXXX-XXXX-XXXX-XXXX" value="{{ $licenseKey }}">
+                    <button class="sb-btn" type="submit">Save &amp; verify</button>
+                    <button class="sb-btn sb-ghost" type="button" id="sb-refresh">Refresh</button>
+                </form>
+            @endif
             <p class="sb-muted">By using this software you agree to the <a href="{{ $urls['terms'] }}">terms</a>.</p>
         </section>
     @else
@@ -151,11 +159,13 @@ if (form) {
             await loadStatus();
         });
     });
-    $('sb-refresh').addEventListener('click', (e) => busy(e.currentTarget, async () => {
-        const r = await api.refreshLicense();
-        if (r.ok) { paint(r.data); say('License refreshed.', 'ok'); }
-    }));
 }
+$('sb-refresh')?.addEventListener('click', (e) => busy(e.currentTarget, async () => {
+    const r = await api.refreshLicense();
+    if (r.ok) { paint(r.data); say('License refreshed.', 'ok'); }
+    // Paid up: the key is editable again.
+    if (r.ok && !r.data.key_locked && !form) window.location.reload();
+}));
 
 $('sb-check-update')?.addEventListener('click', (e) => busy(e.currentTarget, async () => {
     const d = await api.checkUpdate();

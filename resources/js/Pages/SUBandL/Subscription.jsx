@@ -10,6 +10,7 @@ export default function Subscription({
     canUpdate = false,
     canBackup = false,
     licenseKey = '',
+    keyLocked = false,
     backupEnabled = false,
     backupIntervalHours,
     base = '',
@@ -126,11 +127,21 @@ export default function Subscription({
 
                     <section className="sb-card">
                         <h2>License key</h2>
-                        <form className="sb-row" onSubmit={save}>
-                            <input className="sb-input" value={license} onChange={(e) => setLicense(e.target.value)} autoComplete="off" placeholder="XXXX-XXXX-XXXX-XXXX" />
-                            <button className="sb-btn" type="submit" disabled={busy.save}>Save &amp; verify</button>
-                            <button className="sb-btn sb-ghost" type="button" disabled={busy.refresh} onClick={refresh}>Refresh</button>
-                        </form>
+                        {(status.key_locked ?? keyLocked) ? (
+                            <>
+                                <div className="sb-row">
+                                    <code>{status.license_key ?? licenseKey}</code>
+                                    <button className="sb-btn" type="button" disabled={busy.refresh} onClick={refresh}>Refresh</button>
+                                </div>
+                                <p className="sb-muted">The license is suspended, so the key cannot be changed. Clear the due or contact your provider, then press Refresh.</p>
+                            </>
+                        ) : (
+                            <form className="sb-row" onSubmit={save}>
+                                <input className="sb-input" value={license} onChange={(e) => setLicense(e.target.value)} autoComplete="off" placeholder="XXXX-XXXX-XXXX-XXXX" />
+                                <button className="sb-btn" type="submit" disabled={busy.save}>Save &amp; verify</button>
+                                <button className="sb-btn sb-ghost" type="button" disabled={busy.refresh} onClick={refresh}>Refresh</button>
+                            </form>
+                        )}
                         <p className="sb-muted">By using this software you agree to the <a href={urls.terms}>terms</a>.</p>
                     </section>
                 </>

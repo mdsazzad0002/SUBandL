@@ -11,6 +11,7 @@ const props = defineProps({
     canUpdate: Boolean,
     canBackup: Boolean,
     licenseKey: String,
+    keyLocked: Boolean,
     backupEnabled: Boolean,
     backupIntervalHours: Number,
     base: { type: String, default: '' },
@@ -122,7 +123,14 @@ onMounted(() => {
 
             <section class="sb-card">
                 <h2>License key</h2>
-                <form class="sb-row" @submit.prevent="save">
+                <template v-if="status.key_locked ?? keyLocked">
+                    <div class="sb-row">
+                        <code>{{ status.license_key ?? licenseKey }}</code>
+                        <button class="sb-btn" type="button" :disabled="busy.refresh" @click="refresh">Refresh</button>
+                    </div>
+                    <p class="sb-muted">The license is suspended, so the key cannot be changed. Clear the due or contact your provider, then press Refresh.</p>
+                </template>
+                <form v-else class="sb-row" @submit.prevent="save">
                     <input v-model="license" class="sb-input" autocomplete="off" placeholder="XXXX-XXXX-XXXX-XXXX">
                     <button class="sb-btn" type="submit" :disabled="busy.save">Save &amp; verify</button>
                     <button class="sb-btn sb-ghost" type="button" :disabled="busy.refresh" @click="refresh">Refresh</button>
